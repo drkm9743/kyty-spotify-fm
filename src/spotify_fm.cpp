@@ -1,0 +1,2666 @@
+// Spotify FM para GTA VI (PPSA38500 01.002.001) en KytyPS5-Native, como librería aparte: LD_PRELOAD=spotify-fm.so sobre
+// un kyty_emulator sin modificar. Uso personal. Direcciones del juego: notas públicas de radio305-ps5
+// (docs/gta6-radio-re.md).
+//   KYTY_RADIO_MOD=0         : apagado      KYTY_RADIO_MOD=watch : solo registra la emisora sintonizada
+//   KYTY_RADIO_LOGO=<imagen> : icono de la emisora cuando no hay canción
+// Registro: $XDG_RUNTIME_DIR/kyty-radio.log
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+
+#include "stb_image.h"
+
+#define KYTY_SYSV_ABI __attribute__((sysv_abi))
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <iterator>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <sys/stat.h>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+// The environment for the programs we start (playerctl, curl...): without LD_PRELOAD, they do not need this library.
+char** ChildEnv() {
+	static std::vector<char*>* env = [] {
+		auto* v = new std::vector<char*>;
+		for (char** e = environ; *e != nullptr; e++) {
+			if (std::strncmp(*e, "LD_PRELOAD=", 11) != 0) {
+				v->push_back(strdup(*e));
+			}
+		}
+		v->push_back(nullptr);
+		return v;
+	}();
+	return env->data();
+}
+
+// GTA VI 01.002.001, module-relative (radio305-ps5 docs/gta6-radio-re.md).
+constexpr uint64_t RVA_RADIO_MGR   = 0xDCEC6C0; // global pointer to the radio manager
+constexpr uint64_t MGR_TUNED       = 0xF68;     // station object pointer
+constexpr uint64_t MGR_RADIO_ON    = 0x1008;    // "radio on" flag (per notes)
+constexpr uint64_t ST_SOUND_ID     = 0x8;       // u16
+constexpr uint64_t ST_ASSET        = 0x368;     // asset pointer
+constexpr uint64_t ASSET_NAME_HASH = 0x8;       // u32
+constexpr uint64_t ASSET_WHEEL_POS = 0xC;       // u32 (wheel order x1000)
+constexpr uint64_t MGR_STATIONS    = 0x40;      // station pointer array
+constexpr uint64_t MGR_STATION_CNT = 0x840;     // u32 (141)
+constexpr uint64_t MGR_WHEEL_CNT   = 0x964;     // u32 (stations on the wheel)
+constexpr uint64_t MGR_CALLBACKS   = 0xD78;     // the wheel's script registers a callback here while open
+constexpr uint64_t RVA_CALLBACK_VT = 0xA2EE5A8; // that callback's vtable; kind 1 = radio wheel
+constexpr uint64_t RVA_TEXT_VT     = 0xA3B7D20; // text object {vtable, const char*}
+
+uint64_t g_base = 0;
+uint64_t g_size = 0;
+
+// Wave player (one per playing station stream) and the mixer's buffer pool.
+constexpr uint64_t RVA_WAVE_VTABLE   = 0xA395598; // wave player vtable (RELRO); slot 0 = GenerateFrame
+constexpr uint64_t RVA_GENERATEFRAME = 0x6049F0;
+constexpr uint64_t RVA_MIXER         = 0xDD42B98; // global pointer to the mixer
+constexpr uint64_t MIXER_POOL        = 0x28;      // float buffers, 0x400 bytes (256 floats) each
+constexpr uint64_t WP_BUF_IDS        = 0x8;       // u16[channels], 0xFFFF = none
+constexpr uint64_t WP_SOUND_ID       = 0x34;      // u16, the station's sound id
+constexpr uint64_t WP_CHANNELS       = 0x78;      // u16
+
+std::atomic<bool> g_started {false};
+bool              g_mode_spotify = false;
+std::atomic<bool> g_st_active {false}, g_st_open {false}, g_st_on {false};
+std::atomic<int>  g_st_tuned {-1}, g_st_target {-1}, g_st_count {0};
+std::atomic<int64_t> g_open_at_ms {0};
+std::atomic<uint64_t> g_name_obj {0}; // the replaced station's name text object (found by the scan)
+std::atomic<uint64_t> g_show_obj {0}; // the talk show's line under the wheel
+
+int64_t NowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+std::atomic<bool>     g_hooked {false};
+std::atomic<uint32_t> g_target {33};   // WKTT
+std::atomic<uint64_t> g_silenced {0};  // blocks silenced (diagnostics)
+uint64_t              g_orig_generate = 0;
+
+using GenerateFn = uint64_t KYTY_SYSV_ABI (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+
+// ---- Spotify's audio into the game (KYTY_RADIO_INJECT, default on): Spotify plays into a null sink
+// "kyty_spotify" (its stream is moved there; the sink goes away, and the stream back, when the game ends);
+// parec reads its monitor as 48 kHz float stereo into a ring the audio thread takes 256-frame blocks from.
+std::atomic<bool>     g_inject {false};
+std::atomic<uint64_t> g_owner {0};
+std::atomic<int64_t>  g_owner_ns {0};
+constexpr uint32_t    RING_FRAMES = 16384; // power of two
+float                 g_ring[RING_FRAMES * 2];
+std::atomic<uint32_t> g_ring_w {0}, g_ring_r {0}; // frames written / read (wrapping)
+std::atomic<uint32_t> g_underruns {0};
+
+std::atomic<float>    g_gain {1.0f};         // Spotify's level into the game (KYTY_RADIO_GAIN, live file kyty-radio-gain.txt)
+std::atomic<uint64_t> g_lvl_ours_sq {0}, g_lvl_ours_n {0};   // mean square x 1e9 / samples: injected
+std::atomic<uint64_t> g_lvl_game_sq {0}, g_lvl_game_n {0};   // ... and the other stations' blocks
+
+void Meter(const float* x, int n, std::atomic<uint64_t>& sq, std::atomic<uint64_t>& cnt) {
+	double a = 0;
+	for (int k = 0; k < n; k++) {
+		a += static_cast<double>(x[k]) * x[k];
+	}
+	if (a > 0) { // silent blocks (paused, far away) do not count
+		sq.fetch_add(static_cast<uint64_t>(a * 1e9), std::memory_order_relaxed);
+		cnt.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+	}
+}
+
+// Gain with a soft limit above 0.9 (no hard clipping when raised).
+inline float Shape(float x, float g) {
+	const float y = x * g, m = std::fabs(y);
+	if (m <= 0.9f) {
+		return y;
+	}
+	return std::copysign(0.9f + 0.1f * std::tanh((m - 0.9f) / 0.1f), y);
+}
+
+bool PopBlock(float (&b)[2][256]) {
+	const uint32_t w = g_ring_w.load(std::memory_order_acquire);
+	uint32_t       r = g_ring_r.load(std::memory_order_relaxed);
+	if (w - r > 9600) { // more than 200 ms behind: keep 50 ms
+		r = w - 2400;
+	}
+	if (w - r < 256) {
+		g_underruns.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	for (int k = 0; k < 256; k++, r++) {
+		const uint32_t i = (r & (RING_FRAMES - 1)) * 2;
+		b[0][k]          = std::clamp(g_ring[i], -1.0f, 1.0f);
+		b[1][k]          = std::clamp(g_ring[i + 1], -1.0f, 1.0f);
+	}
+	Meter(b[0], 256, g_lvl_ours_sq, g_lvl_ours_n);
+	Meter(b[1], 256, g_lvl_ours_sq, g_lvl_ours_n);
+	g_ring_r.store(r, std::memory_order_release);
+	return true;
+}
+
+// Look-ahead peak limiter (stereo-linked): the gain goes down smoothly over the 5 ms before a peak and back up
+// over ~150 ms, so loud bass is never clipped (clipping is what sounded "crunchy").
+struct Limiter {
+	static constexpr int L = 240; // 5 ms at 48 kHz
+	float                dl[L] = {}, dr[L] = {}, need[L];
+	int                  pos   = 0;
+	float                env   = 1.0f;
+	Limiter() {
+		std::fill(std::begin(need), std::end(need), 1.0f);
+	}
+	void Process(float& l, float& r, float gain) {
+		constexpr float ceiling = 0.95f;
+		const float     a = l * gain, b = r * gain, pk = std::max(std::fabs(a), std::fabs(b));
+		// out: the sample from 5 ms ago, with the gain the window ahead of it needs
+		const float ol = dl[pos], orr = dr[pos];
+		dl[pos]        = a;
+		dr[pos]        = b;
+		need[pos]      = pk > ceiling ? ceiling / pk : 1.0f;
+		pos            = (pos + 1) % L;
+		float want     = 1.0f;
+		for (float v: need) {
+			want = std::min(want, v);
+		}
+		env += (want - env) * (want < env ? 0.03f : 0.00015f); // attack ~0.7 ms*... within the 5 ms; release ~150 ms
+		l = std::clamp(ol * env, -1.0f, 1.0f);
+		r = std::clamp(orr * env, -1.0f, 1.0f);
+	}
+};
+
+void InjectThread(FILE* log) {
+	// Sink + mover + cleanup, in a shell that outlives nothing: it ends (and unloads the sink) with the game.
+	const std::string sh =
+	    "P=" + std::to_string(getpid()) +
+	    "; export LC_ALL=C; pactl list short sinks | grep -q kyty_spotify || "
+	    "M=$(pactl load-module module-null-sink sink_name=kyty_spotify rate=48000 channels=2 "
+	    "sink_properties=device.description=Kyty-Spotify); "
+	    "while kill -0 $P 2>/dev/null; do "
+	    "for i in $(pactl list sink-inputs | awk '/^Sink Input #/{id=substr($3,2)} /application.name = \"Spotify\"/{print id}'); do "
+	    "pactl move-sink-input $i kyty_spotify 2>/dev/null; done; sleep 2; done; "
+	    "[ -n \"$M\" ] && pactl unload-module $M";
+	pid_t pid = 0;
+	{
+		const char* argv[] = {"setsid", "sh", "-c", sh.c_str(), nullptr};
+		posix_spawnp(&pid, "setsid", nullptr, nullptr, const_cast<char* const*>(argv), ChildEnv());
+	}
+	std::fprintf(log, "[Inject] Spotify routed into the game (sink kyty_spotify)\n");
+	std::fflush(log);
+	std::vector<float> buf(512 * 2);
+	static Limiter     lim;
+	for (;;) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		FILE* p = popen("parec -d kyty_spotify.monitor --format=float32le --rate=48000 --channels=2 --raw "
+		                "--latency-msec=10 2>/dev/null",
+		                "r");
+		if (p == nullptr) {
+			continue;
+		}
+		size_t got = 0;
+		while ((got = std::fread(buf.data(), sizeof(float) * 2, 512, p)) > 0) {
+			uint32_t w = g_ring_w.load(std::memory_order_relaxed);
+			const float gain = g_gain.load(std::memory_order_relaxed);
+			for (size_t k = 0; k < got; k++, w++) {
+				float l = buf[k * 2], r = buf[k * 2 + 1];
+				lim.Process(l, r, gain);
+				const uint32_t i = (w & (RING_FRAMES - 1)) * 2;
+				g_ring[i]        = l;
+				g_ring[i + 1]    = r;
+			}
+			g_ring_w.store(w, std::memory_order_release);
+		}
+		pclose(p);
+	}
+}
+
+// Runs on the game's audio thread: no locks, no allocation, no logging.
+uint64_t KYTY_SYSV_ABI GenerateFrameHook(uint64_t self, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+	const uint64_t r = reinterpret_cast<GenerateFn>(g_orig_generate)(self, a1, a2, a3, a4, a5);
+	if (self == 0) {
+		return r;
+	}
+	const auto sound_id = *reinterpret_cast<const volatile uint16_t*>(self + WP_SOUND_ID);
+	if (sound_id != g_target.load(std::memory_order_relaxed)) {
+		if (g_inject.load(std::memory_order_relaxed)) { // the other stations' level, to match ours to it
+			const uint64_t mx = *reinterpret_cast<const volatile uint64_t*>(g_base + RVA_MIXER);
+			const uint64_t pl = mx != 0 ? *reinterpret_cast<const volatile uint64_t*>(mx + MIXER_POOL) : 0;
+			const auto     nc = *reinterpret_cast<const volatile uint16_t*>(self + WP_CHANNELS);
+			for (uint16_t i = 0; pl != 0 && i < nc && i < 2; i++) {
+				const auto id = *reinterpret_cast<const volatile uint16_t*>(self + WP_BUF_IDS + i * 2u);
+				if (id != 0xFFFF) {
+					Meter(reinterpret_cast<const float*>(pl + (static_cast<uint64_t>(id) << 10u)), 256, g_lvl_game_sq, g_lvl_game_n);
+				}
+			}
+		}
+		return r;
+	}
+	const uint64_t mixer = *reinterpret_cast<const volatile uint64_t*>(g_base + RVA_MIXER);
+	if (mixer == 0) {
+		return r;
+	}
+	const uint64_t pool = *reinterpret_cast<const volatile uint64_t*>(mixer + MIXER_POOL);
+	const auto     n    = *reinterpret_cast<const volatile uint16_t*>(self + WP_CHANNELS);
+	if (pool == 0 || n == 0 || n > 16) {
+		return r;
+	}
+	// With injection, one wave player of the station (the owner) plays Spotify's audio; the others are silent
+	// (copies of one station would add up). Ownership passes on after 20 ms without a call.
+	float block[2][256];
+	bool  have = false;
+	if (g_inject.load(std::memory_order_relaxed)) {
+		struct timespec ts {};
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		const int64_t  now_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+		const uint64_t owner  = g_owner.load(std::memory_order_relaxed);
+		if (owner == self || now_ns - g_owner_ns.load(std::memory_order_relaxed) > 20000000) {
+			g_owner.store(self, std::memory_order_relaxed);
+			g_owner_ns.store(now_ns, std::memory_order_relaxed);
+			have = PopBlock(block);
+		}
+	}
+	for (uint16_t i = 0; i < n; i++) {
+		const auto id = *reinterpret_cast<const volatile uint16_t*>(self + WP_BUF_IDS + i * 2u);
+		if (id == 0xFFFF) {
+			continue;
+		}
+		auto* out = reinterpret_cast<float*>(pool + (static_cast<uint64_t>(id) << 10u));
+		if (!have) {
+			std::memset(out, 0, 0x400);
+		} else if (n == 2) {
+			std::memcpy(out, block[i], 0x400);
+		} else {
+			for (int k = 0; k < 256; k++) {
+				out[k] = 0.5f * (block[0][k] + block[1][k]);
+			}
+		}
+	}
+	g_silenced.fetch_add(1, std::memory_order_relaxed);
+	return r;
+}
+
+// Readable mappings of this process, from /proc/self/maps (refreshed when an address is not found,
+// at most once a second). Guest memory shared with the GPU (/dev/dri) cannot be read with
+// process_vm_readv, but it is mapped here, so it is read directly once the map says it is readable.
+struct Region {
+	uint64_t start, end;
+};
+std::vector<Region> g_regions;
+std::mutex          g_regions_lock; // the watcher and the text scan both read the map
+std::chrono::steady_clock::time_point g_regions_at {};
+
+void RefreshRegions() {
+	g_regions.clear();
+	FILE* f = std::fopen("/proc/self/maps", "r");
+	if (f == nullptr) {
+		return;
+	}
+	char line[512];
+	while (std::fgets(line, sizeof(line), f) != nullptr) {
+		unsigned long long a = 0, b = 0;
+		char               perms[8] = {};
+		if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[0] == 'r') {
+			g_regions.push_back({a, b});
+		}
+	}
+	std::fclose(f);
+	g_regions_at = std::chrono::steady_clock::now();
+}
+
+bool Readable(uint64_t addr, size_t size) {
+	std::scoped_lock guard(g_regions_lock);
+	for (int pass = 0; pass < 2; pass++) {
+		for (const auto& r: g_regions) {
+			if (addr >= r.start && addr + size <= r.end) {
+				return true;
+			}
+		}
+		if (pass == 0 && std::chrono::steady_clock::now() - g_regions_at > std::chrono::seconds(1)) {
+			RefreshRegions();
+		} else {
+			break;
+		}
+	}
+	return false;
+}
+
+int g_peek_fail = 0;
+
+// Reads guest memory without faulting: an invalid address returns false.
+template <typename T>
+bool Peek(uint64_t addr, T* out) {
+#if defined(__linux__)
+	if (addr < 0x10000) {
+		g_peek_fail++;
+		return false;
+	}
+	iovec local {out, sizeof(T)};
+	iovec remote {reinterpret_cast<void*>(addr), sizeof(T)};
+	if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(sizeof(T))) {
+		return true;
+	}
+	if (Readable(addr, sizeof(T))) {
+		std::memcpy(out, reinterpret_cast<const void*>(addr), sizeof(T));
+		return true;
+	}
+	g_peek_fail++;
+	return false;
+#else
+	(void)addr;
+	(void)out;
+	return false;
+#endif
+}
+
+FILE* OpenLog() {
+	const char* r    = std::getenv("XDG_RUNTIME_DIR");
+	std::string path = std::string(r != nullptr && *r != '\0' ? r : "/tmp") + "/kyty-radio.log";
+	return std::fopen(path.c_str(), "a");
+}
+
+bool Writable(uint64_t addr) {
+	FILE* f = std::fopen("/proc/self/maps", "r");
+	if (f == nullptr) {
+		return false;
+	}
+	char line[512];
+	bool w = false;
+	while (std::fgets(line, sizeof(line), f) != nullptr) {
+		unsigned long long a = 0, b = 0;
+		char               perms[8] = {};
+		if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && addr >= a && addr + 8 <= b) {
+			w = perms[1] == 'w';
+			break;
+		}
+	}
+	std::fclose(f);
+	return w;
+}
+
+// Swaps vtable slot 0 once it holds the expected GenerateFrame (the version check).
+bool TryInstallHook(FILE* log) {
+	const uint64_t slot     = g_base + RVA_WAVE_VTABLE;
+	const uint64_t expected = g_base + RVA_GENERATEFRAME;
+	uint64_t       cur      = 0;
+	if (!Peek(slot, &cur)) {
+		return false;
+	}
+	if (cur != expected) {
+		static bool said = false;
+		if (!said) {
+			std::fprintf(log, "[Radio] vtable slot 0 = 0x%llx, expected 0x%llx: not hooking (other game version?)\n",
+			             static_cast<unsigned long long>(cur), static_cast<unsigned long long>(expected));
+			std::fflush(log);
+			said = true;
+		}
+		return false;
+	}
+	if (!Writable(slot)) {
+		const uint64_t page = slot & ~0xFFFull;
+		if (mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE) != 0) {
+			std::fprintf(log, "[Radio] vtable not writable (errno %d): not hooking\n", errno);
+			std::fflush(log);
+			return false;
+		}
+	}
+	g_orig_generate = cur;
+	__atomic_store_n(reinterpret_cast<uint64_t*>(slot), reinterpret_cast<uint64_t>(&GenerateFrameHook), __ATOMIC_SEQ_CST);
+	g_hooked = true;
+	std::fprintf(log, "[Radio] GenerateFrame hooked: station %u is muted\n", g_target.load());
+	if (const char* e = std::getenv("KYTY_RADIO_INJECT"); e == nullptr || std::strcmp(e, "0") != 0) {
+		g_inject = true;
+		if (const char* g = std::getenv("KYTY_RADIO_GAIN"); g != nullptr && std::atof(g) > 0) {
+			g_gain = static_cast<float>(std::atof(g));
+		}
+		std::thread(InjectThread, log).detach();
+	}
+	std::fflush(log);
+	return true;
+}
+
+void Playerctl(const char* verb) {
+#if defined(__linux__)
+	const char* argv[] = {"playerctl", "-p", "spotify", verb, nullptr};
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+	posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+	pid_t pid = 0;
+	if (posix_spawnp(&pid, "playerctl", &fa, nullptr, const_cast<char* const*>(argv), ChildEnv()) == 0) {
+		int st = 0;
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+		}
+	}
+	posix_spawn_file_actions_destroy(&fa);
+#else
+	(void)verb;
+#endif
+}
+
+struct Tuned {
+	uint64_t mgr = 0, station = 0, asset = 0;
+	uint16_t sound_id = 0xFFFF;
+	uint32_t hash = 0, wheel = 0xFFFFFFFF;
+	uint8_t  radio_on = 0xFF;
+	bool operator==(const Tuned& o) const {
+		return mgr == o.mgr && station == o.station && sound_id == o.sound_id && hash == o.hash && radio_on == o.radio_on;
+	}
+};
+
+Tuned ReadTuned() {
+	Tuned t;
+	if (!Peek(g_base + RVA_RADIO_MGR, &t.mgr) || t.mgr == 0) {
+		return t;
+	}
+	Peek(t.mgr + MGR_RADIO_ON, &t.radio_on);
+	if (!Peek(t.mgr + MGR_TUNED, &t.station) || t.station == 0) {
+		return t;
+	}
+	Peek(t.station + ST_SOUND_ID, &t.sound_id);
+	if (Peek(t.station + ST_ASSET, &t.asset) && t.asset != 0) {
+		Peek(t.asset + ASSET_NAME_HASH, &t.hash);
+		Peek(t.asset + ASSET_WHEEL_POS, &t.wheel);
+	}
+	return t;
+}
+
+// The callback list: tries the layouts the notes allow ({cap,count,entries} at +0xD78+0x10, or behind a
+// pointer at +0xD78) and entries inline or as pointers. Logs which one matched, once.
+int g_cb_layout = -1;
+bool WheelOpen(uint64_t mgr, FILE* log) {
+	const uint64_t vt = g_base + RVA_CALLBACK_VT;
+	for (int layout = 0; layout < 4; layout++) {
+		if (g_cb_layout >= 0 && layout != g_cb_layout) {
+			continue;
+		}
+		uint64_t list = 0;
+		if (layout < 2) {
+			list = mgr + MGR_CALLBACKS + 0x10;
+		} else {
+			uint64_t p = 0;
+			if (!Peek(mgr + MGR_CALLBACKS, &p) || p == 0) {
+				continue;
+			}
+			list = p + 0x10;
+		}
+		uint32_t count = 0;
+		uint64_t entries = 0;
+		if (!Peek(list + 4, &count) || !Peek(list + 8, &entries) || entries == 0 || count > 64) {
+			continue;
+		}
+		for (uint32_t i = 0; i < count; i++) {
+			uint64_t e = 0;
+			if ((layout & 1) == 0) {
+				if (!Peek(entries + i * 8ull, &e) || e == 0) {
+					continue;
+				}
+			} else {
+				e = entries + i * 0x20ull;
+			}
+			uint64_t v = 0;
+			int32_t  kind = 0;
+			if (Peek(e, &v) && v == vt && Peek(e + 8, &kind) && kind == 1) {
+				if (g_cb_layout < 0) {
+					g_cb_layout = layout;
+					std::fprintf(log, "[Radio] wheel callback found (layout %d)\n", layout);
+					std::fflush(log);
+				}
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// One-off, read-only: finds text objects {text vtable, char*} in the guest heap (private memory, not the
+// GPU's) and logs those whose string mentions the given words, and hash-table slots {u32 hash, u32, u64 object}
+// for the station's name hash.
+// Copies guest memory through a pipe: an unmapped address gives EFAULT instead of a crash, and unlike
+// process_vm_readv it works on memory shared with the GPU (copy_from_user faults it in, it does not pin it).
+struct SafeReader {
+	int fd[2] = {-1, -1};
+	SafeReader() {
+		if (pipe2(fd, O_CLOEXEC | O_NONBLOCK) == 0) {
+			fcntl(fd[1], F_SETPIPE_SZ, 1 << 20);
+		}
+	}
+	~SafeReader() {
+		for (int f: fd) {
+			if (f >= 0) {
+				close(f);
+			}
+		}
+	}
+	// Up to 1 MiB; false if any of it is not readable.
+	bool Read(uint64_t addr, void* out, size_t n) {
+		if (fd[0] < 0) {
+			return false;
+		}
+		const ssize_t w = write(fd[1], reinterpret_cast<const void*>(addr), n);
+		if (w <= 0) {
+			return false;
+		}
+		size_t got = 0;
+		while (got < static_cast<size_t>(w)) {
+			const ssize_t r = read(fd[0], static_cast<char*>(out) + got, static_cast<size_t>(w) - got);
+			if (r <= 0) {
+				break;
+			}
+			got += static_cast<size_t>(r);
+		}
+		return got == n;
+	}
+};
+
+// One-off, read-only: finds text objects {text vtable, char*} in guest memory and logs those whose string
+// mentions the given words, and hash-table slots {u32 hash, u32, u64 object} for the station's name hash.
+void ScanTexts(FILE* log, uint32_t name_hash) {
+	const uint64_t vt = g_base + RVA_TEXT_VT;
+	FILE*          m  = std::fopen("/proc/self/maps", "r");
+	if (m == nullptr) {
+		return;
+	}
+	struct R {
+		uint64_t a, b;
+	};
+	std::vector<R> rs;
+	char           line[512];
+	while (std::fgets(line, sizeof(line), m) != nullptr) {
+		unsigned long long a = 0, b = 0;
+		char               perms[8] = {};
+		if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[0] == 'r' && perms[1] == 'w' &&
+		    a >= 0x100000000ull && b <= 0x7E0000000000ull && std::strstr(line, ".so") == nullptr &&
+		    std::strstr(line, "[") == nullptr) {
+			rs.push_back({a, b});
+		}
+	}
+	std::fclose(m);
+	SafeReader             rd;
+	std::vector<uint64_t>  buf((1u << 20) / 8);
+	const auto             t0      = std::chrono::steady_clock::now();
+	uint64_t               scanned = 0, skipped = 0;
+	int                    objects = 0, printed = 0;
+	const char*            words[] = {"NSLV", "Brick", "BRICK", "OPINI", "WKTT"};
+	auto read_str = [&rd](uint64_t p, char* out, size_t cap) {
+		out[0] = 0;
+		for (size_t i = 0; i + 1 < cap; i++) {
+			if (!rd.Read(p + i, &out[i], 1) || out[i] == 0) {
+				out[i] = 0;
+				return;
+			}
+		}
+		out[cap - 1] = 0;
+	};
+	for (const auto& r: rs) {
+		for (uint64_t p = r.a; p < r.b; p += (1u << 20)) {
+			const size_t n = static_cast<size_t>(std::min<uint64_t>(1u << 20, r.b - p));
+			if (!rd.Read(p, buf.data(), n)) {
+				skipped += n;
+				continue;
+			}
+			scanned += n;
+			for (size_t i = 0; i + 1 < n / 8; i++) {
+				const uint64_t q = buf[i];
+				if (q == vt) {
+					objects++;
+					char str[96];
+					read_str(buf[i + 1], str, sizeof(str));
+					if (std::strcmp(str, "La opini\xc3\xb3n de Brick") == 0) {
+						g_show_obj = p + i * 8;
+					}
+					for (const char* wd: words) {
+						if (std::strstr(str, wd) != nullptr && printed < 80) {
+							std::fprintf(log, "[Radio] text object 0x%llx -> \"%s\"\n", static_cast<unsigned long long>(p + i * 8), str);
+							printed++;
+							break;
+						}
+					}
+				} else if (static_cast<uint32_t>(q) == name_hash && printed < 80) {
+					uint64_t ovt = 0;
+					if (rd.Read(buf[i + 1], &ovt, 8) && ovt == vt) {
+						uint64_t sp = 0;
+						char     str[96] = {};
+						if (rd.Read(buf[i + 1] + 8, &sp, 8)) {
+							read_str(sp, str, sizeof(str));
+						}
+						g_name_obj = buf[i + 1];
+						std::fprintf(log, "[Radio] name-hash slot 0x%llx -> object 0x%llx \"%s\"\n",
+						             static_cast<unsigned long long>(p + i * 8), static_cast<unsigned long long>(buf[i + 1]), str);
+						printed++;
+					}
+				}
+			}
+		}
+	}
+	std::fprintf(log, "[Radio] text scan: %zu regions, %llu MiB read, %llu MiB unreadable, %d text objects, %.1f s\n",
+	             rs.size(), static_cast<unsigned long long>(scanned >> 20), static_cast<unsigned long long>(skipped >> 20),
+	             objects, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+	std::fflush(log);
+}
+
+bool CaptureBig(const char* const* argv, std::string* out, size_t cap, int timeout_ms = 7000);
+
+// Runs argv (no shell) and returns its stdout (at most 4 KiB, 1 s).
+bool Capture(const char* const* argv, std::string* out) {
+	return CaptureBig(argv, out, 4096, 1000);
+}
+
+bool CaptureBig(const char* const* argv, std::string* out, size_t cap, int timeout_ms) {
+	int fds[2];
+	if (pipe2(fds, O_CLOEXEC) != 0) {
+		return false;
+	}
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+	posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+	pid_t pid = 0;
+	const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, const_cast<char* const*>(argv), ChildEnv());
+	posix_spawn_file_actions_destroy(&fa);
+	close(fds[1]);
+	if (rc != 0) {
+		close(fds[0]);
+		return false;
+	}
+	std::string data;
+	char        b[1024];
+	for (;;) {
+		pollfd pf {fds[0], POLLIN, 0};
+		if (poll(&pf, 1, timeout_ms) <= 0) {
+			kill(pid, SIGKILL);
+			break;
+		}
+		const ssize_t n = read(fds[0], b, sizeof(b));
+		if (n <= 0) {
+			break;
+		}
+		if (data.size() > cap) {
+			kill(pid, SIGKILL);
+			break;
+		}
+		data.append(b, static_cast<size_t>(n));
+	}
+	close(fds[0]);
+	int st = 0;
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+	}
+	*out = std::move(data);
+	return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+// Spotify's Linux client puts only the main artist in MPRIS. The track's public page lists them all
+// (<meta name="music:musician_description" content="A, B">); fetched once per track, in the background.
+std::string HtmlUnescape(const std::string& in) {
+	static const std::pair<const char*, const char*> ents[] = {{"&amp;", "&"}, {"&quot;", "\""}, {"&#x27;", "'"},
+	                                                           {"&#39;", "'"}, {"&lt;", "<"}, {"&gt;", ">"}};
+	std::string out;
+	for (size_t i = 0; i < in.size();) {
+		bool hit = false;
+		for (const auto& [e, r]: ents) {
+			if (in.compare(i, std::strlen(e), e) == 0) {
+				out += r;
+				i += std::strlen(e);
+				hit = true;
+				break;
+			}
+		}
+		if (!hit) {
+			out += in[i++];
+		}
+	}
+	return out;
+}
+
+std::mutex  g_artists_lock;
+std::string g_artists_id, g_artists_val; // track id -> all artists ("" while fetching or on failure)
+bool        g_artists_busy = false;
+
+std::string AllArtists(const std::string& trackid, FILE* log) {
+	const std::string prefix = "/com/spotify/track/";
+	if (trackid.compare(0, prefix.size(), prefix) != 0) {
+		return {};
+	}
+	const std::string id = trackid.substr(prefix.size());
+	if (id.size() != 22 || !std::all_of(id.begin(), id.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; })) {
+		return {};
+	}
+	std::lock_guard lk(g_artists_lock);
+	if (g_artists_id == id) {
+		return g_artists_val;
+	}
+	if (g_artists_busy) {
+		return {};
+	}
+	g_artists_id   = id;
+	g_artists_val  = {};
+	g_artists_busy = true;
+	std::thread([id, log] {
+		const std::string url    = "https://open.spotify.com/track/" + id;
+		const char*       argv[] = {"curl", "-s", "-L", "-m", "6", "--max-filesize", "4000000", "-A", "Mozilla/5.0", "-r", "0-65535",
+		                            url.c_str(), nullptr};
+		std::string page;
+		CaptureBig(argv, &page, 256 * 1024);
+		std::string val;
+		const std::string key = "name=\"music:musician_description\" content=\"";
+		if (const auto a = page.find(key); a != std::string::npos) {
+			const auto b = page.find('"', a + key.size());
+			if (b != std::string::npos) {
+				val = HtmlUnescape(page.substr(a + key.size(), b - a - key.size()));
+			}
+		}
+		std::lock_guard lk2(g_artists_lock);
+		if (g_artists_id == id) {
+			g_artists_val = val;
+		}
+		g_artists_busy = false;
+		std::fprintf(log, "[Radio] artists for %s: \"%s\"\n", id.c_str(), val.c_str());
+		std::fflush(log);
+	}).detach();
+	return {};
+}
+
+// The game's text markup starts with '~': keep it out of song names; collapse control characters and spaces;
+// cut at max bytes on a UTF-8 boundary.
+std::string WheelField(const std::string& in, size_t max) {
+	std::string out;
+	for (const unsigned char c: in) {
+		if (c == '~') {
+			out += '-';
+		} else if (c < 0x20 || c == ' ') {
+			if (!out.empty() && out.back() != ' ') {
+				out += ' ';
+			}
+		} else {
+			out += static_cast<char>(c);
+		}
+	}
+	while (!out.empty() && out.back() == ' ') {
+		out.pop_back();
+	}
+	if (out.size() > max) {
+		size_t cut = max - 3;
+		while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) {
+			cut--;
+		}
+		out = out.substr(0, cut) + "...";
+	}
+	return out;
+}
+
+std::atomic<bool>     g_has_song {false};
+std::atomic<int64_t>  g_label_ms {0};       // when the wheel last built our station's label
+std::atomic<bool>     g_label_line {false}; // whether that label had the (small) segment line
+std::atomic<int64_t>  g_copy_event_ms {0};  // when the UI may have made a new copy of the line (label, show start)
+std::atomic<uint64_t> g_line_obj_for_hook {0}; // the line's text object, for the lookup hook
+std::mutex            g_line_lock;
+std::string           g_line_now; // the line (song~n~artists) as written to the text object
+std::atomic<uint32_t> g_target_hash {0};
+std::atomic<int>      g_target_index {-1};  // index in the radio list (radio_mgr+0x40)
+std::atomic<int>      g_text_gen {0};       // bumped on each wheel text change
+
+// Two buffers that are never freed: the game may still read the old one while the new one is pointed to.
+char        g_text_buf[2][512];
+char        g_line_buf[2][512];
+int         g_text_slot = 0;
+
+bool PointText(uint64_t obj, const char* str) {
+	uint64_t vt = 0, cur = 0;
+	if (obj == 0 || !Peek(obj, &vt) || vt != g_base + RVA_TEXT_VT || !Peek(obj + 8, &cur)) {
+		return false;
+	}
+	if (cur != reinterpret_cast<uint64_t>(str)) {
+		__atomic_store_n(reinterpret_cast<uint64_t*>(obj + 8), reinterpret_cast<uint64_t>(str), __ATOMIC_SEQ_CST);
+	}
+	return true;
+}
+
+// Station name, song and artists into the station's name object ("name~n~title~n~artist"), every 0.5 s.
+void UpdateTexts(FILE* log) {
+	static std::string last, last_line;
+	static auto        next = std::chrono::steady_clock::time_point {};
+	const uint64_t     obj  = g_name_obj.load();
+	if (std::chrono::steady_clock::now() < next) {
+		return;
+	}
+	next = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+	const char* argv[] = {"playerctl", "-p", "spotify", "metadata", "--format", "{{xesam:title}}\t{{xesam:artist}}\t{{mpris:trackid}}\t{{status}}", nullptr};
+	std::string out;
+	std::string title, artist;
+	bool        playing = false;
+	if (Capture(argv, &out)) {
+		while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+			out.pop_back();
+		}
+		const auto tab  = out.find('\t');
+		const auto tab2 = tab == std::string::npos ? std::string::npos : out.find('\t', tab + 1);
+		title           = out.substr(0, tab);
+		artist          = tab == std::string::npos ? "" : out.substr(tab + 1, tab2 == std::string::npos ? std::string::npos : tab2 - tab - 1);
+		const auto        tab3 = tab2 == std::string::npos ? std::string::npos : out.find('\t', tab2 + 1);
+		const std::string id   = tab2 == std::string::npos ? "" : out.substr(tab2 + 1, tab3 == std::string::npos ? std::string::npos : tab3 - tab2 - 1);
+		playing                = tab3 != std::string::npos && out.compare(tab3 + 1, std::string::npos, "Playing") == 0;
+		const std::string all = AllArtists(id, log);
+		if (!all.empty()) {
+			artist = all;
+		}
+	}
+	if (!g_st_on.load()) { // radio off: only the station name, no song
+		title.clear();
+		artist.clear();
+	}
+	const char* name = std::getenv("KYTY_RADIO_NAME");
+	// As the game lays it out: the station name (large) in the name object; song and artists (two smaller lines)
+	// in the line under it, which on this talk station holds the show's name. Without that object yet,
+	// everything goes in the name object.
+	const uint64_t show    = g_show_obj.load();
+	std::string       sname = WheelField(name != nullptr && *name != '\0' ? name : "SPOTIFY", 40);
+	{ // test hook: $XDG_RUNTIME_DIR/kyty-radio-name.txt replaces the station name while it exists
+		const char*       rt = std::getenv("XDG_RUNTIME_DIR");
+		const std::string f  = std::string(rt != nullptr ? rt : "/tmp") + "/kyty-radio-name.txt";
+		if (FILE* t = std::fopen(f.c_str(), "rb"); t != nullptr) {
+			char   b[100] = {};
+			size_t n      = std::fread(b, 1, sizeof(b) - 1, t);
+			std::fclose(t);
+			while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) {
+				b[--n] = 0;
+			}
+			sname = b;
+		}
+	}
+	std::string       line;
+	if (!title.empty()) {
+		line = WheelField(title, 120);
+	}
+	if (!artist.empty()) {
+		// The game's style: "A, B, C & D", the whole list (it wraps long lines itself).
+		std::string a = artist;
+		if (const auto comma = a.rfind(", "); comma != std::string::npos) {
+			a = a.substr(0, comma) + " & " + a.substr(comma + 2);
+		}
+		line += (line.empty() ? "" : "~n~") + WheelField(a, 300);
+	}
+	{ // test hook: $XDG_RUNTIME_DIR/kyty-radio-line.txt replaces the line verbatim while it exists
+		const char* rt = std::getenv("XDG_RUNTIME_DIR");
+		const std::string f = std::string(rt != nullptr ? rt : "/tmp") + "/kyty-radio-line.txt";
+		if (FILE* t = std::fopen(f.c_str(), "rb"); t != nullptr) {
+			char   b[400] = {};
+			size_t n      = std::fread(b, 1, sizeof(b) - 1, t);
+			std::fclose(t);
+			while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) {
+				b[--n] = 0;
+			}
+			line = b;
+		}
+	}
+	// Invisible padding (~s~ draws nothing): the wheel copies the line on tuning in, sized to it; the padding
+	// leaves room to rewrite that copy with longer songs later.
+	if (!line.empty()) {
+		while (line.size() + 3 <= 300) {
+			line += "~s~";
+		}
+	}
+	// The segment line shows only while WKTT's segment has one (its show). The last label the wheel built tells:
+	// with it, the song goes in that small line; without it, in the name (so it always shows).
+	std::string bare = line;
+	while (bare.size() >= 3 && bare.compare(bare.size() - 3, 3, "~s~") == 0) {
+		bare.resize(bare.size() - 3);
+	}
+	// The song always goes in the name (large): the segment line shows only during WKTT's show, and the wheel
+	// decides the name and that line at different moments, so splitting them showed the song twice at times.
+	const std::string text = bare.empty() ? sname : sname + "~n~" + bare;
+	line.clear(); // the show's line stays empty
+	if (text != last || line != last_line) {
+		last        = text;
+		last_line   = line;
+		g_text_slot ^= 1;
+		std::snprintf(g_text_buf[g_text_slot], sizeof(g_text_buf[0]), "%s", text.c_str());
+		std::snprintf(g_line_buf[g_text_slot], sizeof(g_line_buf[0]), "%s", line.c_str());
+		g_text_gen++;
+		std::fprintf(log, "[Radio] wheel text: \"%s\" / \"%s\"\n", g_text_buf[g_text_slot], show != 0 ? g_line_buf[g_text_slot] : "");
+		std::fflush(log);
+	}
+	g_has_song = !title.empty() && playing;
+	{
+		std::lock_guard lk(g_line_lock);
+		g_line_now = show != 0 ? line : std::string();
+	}
+	g_line_obj_for_hook = show;
+	if (obj == 0) {
+		return;
+	}
+	if (!PointText(obj, g_text_buf[g_text_slot])) {
+		std::fprintf(log, "[Radio] name object 0x%llx is no longer a text object; scanning again later\n",
+		             static_cast<unsigned long long>(obj));
+		std::fflush(log);
+		g_name_obj = 0;
+	}
+	if (show != 0 && !PointText(show, g_line_buf[g_text_slot])) {
+		std::fprintf(log, "[Radio] show line object 0x%llx went away\n", static_cast<unsigned long long>(show));
+		std::fflush(log);
+		g_show_obj = 0;
+		last.clear();
+	}
+}
+
+// ---- Station icon: the game's own 256x256 BC7 texture for the station, rewritten in place ----
+// Chain (radio305 notes, 01.002.001): radio_mgr.ui (+0x8, count u16 at +0x10) = {u32 hash, u32 text, u64 icon key,
+// u64}; icon index buckets/counts/pages; row+6 = slot index; slot = {u64 texture, .., u16 use at +0xC};
+// texture = {vtable, u32 tile size 0x1000, u16 tiles 16, .., +0x18 pixels, +0x54 u32 bytes 0x10000}.
+constexpr uint64_t RVA_ICON_BUCKETS = 0xE379C10;
+constexpr uint64_t RVA_ICON_COUNTS  = 0xE377C00;
+constexpr uint64_t RVA_ICON_PAGES   = 0xE376C00;
+constexpr uint64_t RVA_ICON_SLOTS   = 0xE76F230;
+constexpr uint64_t RVA_ICON_TEX_VT  = 0xA398C50;
+constexpr size_t   ICON_BYTES       = 0x10000;
+
+void ListIconSlots(FILE* log) {
+	uint64_t slots = 0;
+	if (!Peek(g_base + RVA_ICON_SLOTS, &slots) || slots == 0) {
+		std::fprintf(log, "[Icon] slot table missing\n");
+		return;
+	}
+	int found = 0;
+	for (uint32_t i = 0; i < 4096; i++) {
+		uint64_t tex = 0, vt = 0, px = 0;
+		uint16_t use0 = 0, use2 = 0;
+		if (!Peek(slots + (static_cast<uint64_t>(i) << 4), &tex)) {
+			break;
+		}
+		Peek(slots + (static_cast<uint64_t>(i) << 4) + 0xC, &use0);
+		Peek(slots + (static_cast<uint64_t>(i) << 4) + 0xE, &use2);
+		if (tex != 0 && Peek(tex, &vt) && vt == g_base + RVA_ICON_TEX_VT) {
+			Peek(tex + 0x18, &px);
+			if (found < 64) {
+				std::fprintf(log, "[Icon] slot %u tex 0x%llx use %u/%u px 0x%llx\n", i, static_cast<unsigned long long>(tex), use0, use2,
+				             static_cast<unsigned long long>(px));
+			}
+			found++;
+		}
+	}
+	std::fprintf(log, "[Icon] %d resident icon textures\n", found);
+	std::fflush(log);
+}
+
+// Icon textures come in two formats: 256x256 BC7 (16 tiles, 64 KB) and 256x256 BC1 (8 tiles, 32 KB; WKTT's).
+std::atomic<uint32_t> g_icon_bytes {0};
+
+uint64_t FindIconPixels(uint64_t mgr, uint32_t hash, FILE* log, bool verbose) {
+	uint64_t ui = 0;
+	uint16_t n  = 0;
+	if (!Peek(mgr + 0x8, &ui) || !Peek(mgr + 0x10, &n) || ui == 0) {
+		return 0;
+	}
+	uint64_t key = 0;
+	for (uint32_t i = 0; i < n && i < 256; i++) {
+		uint32_t h = 0;
+		if (Peek(ui + i * 0x18ull, &h) && h == hash) {
+			Peek(ui + i * 0x18ull + 8, &key);
+			break;
+		}
+	}
+	if (key == 0) {
+		if (verbose) {
+			std::fprintf(log, "[Icon] no ui entry for 0x%08x (%u entries)\n", hash, n);
+		}
+		return 0;
+	}
+	uint64_t bucket = 0;
+	uint16_t count  = 0;
+	if (!Peek(g_base + RVA_ICON_BUCKETS + (key & 0xFFF) * 8, &bucket) || !Peek(g_base + RVA_ICON_COUNTS + (key & 0xFFF) * 2, &count) ||
+	    bucket == 0) {
+		return 0;
+	}
+	uint64_t row = 0;
+	for (uint32_t i = 0; i < count && i < 4096; i++) {
+		uint64_t v = 0;
+		if (Peek(bucket + i * 8ull, &v) && (v & ((1ull << 41) - 1)) == (key >> 23)) {
+			uint64_t pp = 0, page = 0; // row = [[pages + page*8]] + off
+			if (Peek(g_base + RVA_ICON_PAGES + ((v >> 41) & 0xFF) * 8, &pp) && pp != 0 && Peek(pp, &page) && page != 0) {
+				row = page + (v >> 49) * 8;
+			}
+			break;
+		}
+	}
+	uint16_t idx = 0;
+	uint64_t slots = 0, tex = 0, vt = 0, px = 0;
+	uint32_t tile = 0, bytes = 0;
+	uint16_t tiles = 0, use = 0;
+	const bool ok = row != 0 && Peek(row + 6, &idx) && Peek(g_base + RVA_ICON_SLOTS, &slots) && slots != 0 &&
+	                Peek(slots + (static_cast<uint64_t>(idx) << 4), &tex) && Peek(slots + (static_cast<uint64_t>(idx) << 4) + 0xC, &use) &&
+	                tex != 0 && Peek(tex, &vt) && vt == g_base + RVA_ICON_TEX_VT && Peek(tex + 8, &tile) && tile == 0x1000 &&
+	                Peek(tex + 0xC, &tiles) && Peek(tex + 0x54, &bytes) &&
+	                ((tiles == 16 && bytes == 0x10000) || (tiles == 8 && bytes == 0x8000)) && Peek(tex + 0x18, &px) && px != 0 &&
+	                Readable(px, bytes);
+	g_icon_bytes = ok ? bytes : 0;
+	static uint64_t prev_sig = 0;
+	uint64_t        rowq     = 0;
+	if (row != 0) {
+		Peek(row, &rowq);
+	}
+	const uint64_t sig = key ^ (row * 31) ^ (static_cast<uint64_t>(idx) << 48) ^ (tex * 7) ^ (ok ? 1 : 0);
+	if (sig != prev_sig) {
+		prev_sig = sig;
+		verbose  = true;
+	}
+	if (verbose && tex != 0) {
+		uint64_t tvt = 0, tpx = 0;
+		uint32_t ttile = 0, tbytes = 0;
+		uint16_t ttiles = 0;
+		Peek(tex, &tvt);
+		Peek(tex + 8, &ttile);
+		Peek(tex + 0xC, &ttiles);
+		Peek(tex + 0x18, &tpx);
+		Peek(tex + 0x54, &tbytes);
+		std::fprintf(log, "[Icon] tex fields: vt +0x%llx tile 0x%x tiles %u px 0x%llx bytes 0x%x readable %d\n",
+		             static_cast<unsigned long long>(tvt - g_base), ttile, ttiles, static_cast<unsigned long long>(tpx), tbytes,
+		             tpx != 0 && Readable(tpx, tbytes != 0 ? tbytes : 1) ? 1 : 0);
+	}
+	if (verbose) {
+		std::fprintf(log, "[Icon] row qword 0x%016llx slots 0x%llx\n", static_cast<unsigned long long>(rowq),
+		             static_cast<unsigned long long>(slots));
+		std::fprintf(log, "[Icon] key 0x%llx bucket %u row 0x%llx idx %u tex 0x%llx use %u -> %s px 0x%llx\n",
+		             static_cast<unsigned long long>(key), count, static_cast<unsigned long long>(row), idx,
+		             static_cast<unsigned long long>(tex), use, ok ? "ok" : "not resident", static_cast<unsigned long long>(px));
+		std::fflush(log);
+	}
+	return ok ? px : 0;
+}
+
+// Byte offset of 4x4 block (bx, by) in the texture: 16 tiles of 16x16 blocks in row order; inside a tile the
+// block index bits are y0 y1 x0 x1 y2 x2 y3 x3 (low to high).
+size_t IconBlockOffset(int bx, int by) {
+	const int tile = (by >> 4) * 4 + (bx >> 4);
+	const int x = bx & 15, y = by & 15;
+	const int i = ((y >> 0) & 1) << 0 | ((y >> 1) & 1) << 1 | ((x >> 0) & 1) << 2 | ((x >> 1) & 1) << 3 | ((y >> 2) & 1) << 4 |
+	              ((x >> 2) & 1) << 5 | ((y >> 3) & 1) << 6 | ((x >> 3) & 1) << 7;
+	return static_cast<size_t>(tile) * 4096 + static_cast<size_t>(i) * 16;
+}
+
+// BC7 mode 6 (one subset, RGBA 7.7.7.7 endpoints + p-bit, 4-bit indices): principal axis fit, both p-bit pairs tried.
+void EncodeBc7Mode6(const uint8_t px[16][4], uint8_t out[16]) {
+	static const int w4[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+	float mean[4] = {};
+	for (int i = 0; i < 16; i++) {
+		for (int c = 0; c < 4; c++) {
+			mean[c] += px[i][c] / 16.0f;
+		}
+	}
+	float cov[4][4] = {};
+	for (int i = 0; i < 16; i++) {
+		for (int a = 0; a < 4; a++) {
+			for (int b = 0; b < 4; b++) {
+				cov[a][b] += (px[i][a] - mean[a]) * (px[i][b] - mean[b]);
+			}
+		}
+	}
+	float axis[4] = {1, 1, 1, 0};
+	for (int it = 0; it < 8; it++) {
+		float nx[4] = {};
+		for (int a = 0; a < 4; a++) {
+			for (int b = 0; b < 4; b++) {
+				nx[a] += cov[a][b] * axis[b];
+			}
+		}
+		const float len = std::sqrt(nx[0] * nx[0] + nx[1] * nx[1] + nx[2] * nx[2] + nx[3] * nx[3]);
+		if (len < 1e-6f) {
+			break;
+		}
+		for (int a = 0; a < 4; a++) {
+			axis[a] = nx[a] / len;
+		}
+	}
+	float lo = 1e9f, hi = -1e9f;
+	for (int i = 0; i < 16; i++) {
+		float t = 0;
+		for (int c = 0; c < 4; c++) {
+			t += (px[i][c] - mean[c]) * axis[c];
+		}
+		lo = std::min(lo, t);
+		hi = std::max(hi, t);
+	}
+	int best_err = INT32_MAX;
+	for (int p0 = 0; p0 < 2; p0++) {
+		for (int p1 = 0; p1 < 2; p1++) {
+			int e[2][4], q[2][4];
+			for (int c = 0; c < 4; c++) {
+				const float f[2] = {mean[c] + axis[c] * lo, mean[c] + axis[c] * hi};
+				for (int k = 0; k < 2; k++) {
+					const int p = k == 0 ? p0 : p1;
+					int       v = static_cast<int>(std::lround((std::clamp(f[k], 0.0f, 255.0f) - p) / 2.0f));
+					v           = std::clamp(v, 0, 127);
+					q[k][c]     = v;
+					e[k][c]     = (v << 1) | p;
+				}
+			}
+			int pal[16][4];
+			for (int j = 0; j < 16; j++) {
+				for (int c = 0; c < 4; c++) {
+					pal[j][c] = ((64 - w4[j]) * e[0][c] + w4[j] * e[1][c] + 32) >> 6;
+				}
+			}
+			int idx[16], err = 0;
+			for (int i = 0; i < 16; i++) {
+				int bj = 0, bd = INT32_MAX;
+				for (int j = 0; j < 16; j++) {
+					int d = 0;
+					for (int c = 0; c < 4; c++) {
+						const int t = pal[j][c] - px[i][c];
+						d += t * t;
+					}
+					if (d < bd) {
+						bd = d;
+						bj = j;
+					}
+				}
+				idx[i] = bj;
+				err += bd;
+			}
+			if (err >= best_err) {
+				continue;
+			}
+			best_err = err;
+			int pp[2] = {p0, p1};
+			if (idx[0] & 8) { // the anchor index must have its top bit clear: swap the endpoints
+				std::swap(q[0], q[1]);
+				std::swap(pp[0], pp[1]);
+				for (int& v: idx) {
+					v = 15 - v;
+				}
+			}
+			uint64_t lo64 = 0, hi64 = 0;
+			int      bit  = 0;
+			auto     put  = [&](uint64_t v, int nbits) {
+                for (int b = 0; b < nbits; b++, bit++) {
+                    const uint64_t one = (v >> b) & 1;
+                    if (bit < 64) {
+                        lo64 |= one << bit;
+                    } else {
+                        hi64 |= one << (bit - 64);
+                    }
+                }
+			};
+			put(1u << 6, 7);
+			for (int c = 0; c < 4; c++) {
+				put(static_cast<uint64_t>(q[0][c]), 7);
+				put(static_cast<uint64_t>(q[1][c]), 7);
+			}
+			put(static_cast<uint64_t>(pp[0]), 1);
+			put(static_cast<uint64_t>(pp[1]), 1);
+			put(static_cast<uint64_t>(idx[0]), 3);
+			for (int i = 1; i < 16; i++) {
+				put(static_cast<uint64_t>(idx[i]), 4);
+			}
+			std::memcpy(out, &lo64, 8);
+			std::memcpy(out + 8, &hi64, 8);
+		}
+	}
+}
+
+
+// BC1 icon (256x256, 32 KB): 8 tiles of 128x64 px (32x16 blocks of 8 bytes), 2 per row; inside a tile the block
+// index bits are x0 y0 y1 x1 x2 y2 x3 y3 x4 (low to high). Found from WKTT's own icon.
+size_t IconBlockOffsetBc1(int bx, int by) {
+	const int tile = (by >> 4) * 2 + (bx >> 5);
+	const int x = bx & 31, y = by & 15;
+	const int i = ((x >> 0) & 1) << 0 | ((y >> 0) & 1) << 1 | ((y >> 1) & 1) << 2 | ((x >> 1) & 1) << 3 | ((x >> 2) & 1) << 4 |
+	              ((y >> 2) & 1) << 5 | ((x >> 3) & 1) << 6 | ((y >> 3) & 1) << 7 | ((x >> 4) & 1) << 8;
+	return static_cast<size_t>(tile) * 4096 + static_cast<size_t>(i) * 8;
+}
+
+// Opaque BC1 (4-colour mode): principal axis endpoints, then the best of a few endpoint pairs.
+void EncodeBc1(const uint8_t px[16][4], uint8_t out[8]) {
+	float mean[3] = {};
+	for (int i = 0; i < 16; i++) {
+		for (int c = 0; c < 3; c++) {
+			mean[c] += px[i][c] / 16.0f;
+		}
+	}
+	float cov[3][3] = {};
+	for (int i = 0; i < 16; i++) {
+		for (int a = 0; a < 3; a++) {
+			for (int b = 0; b < 3; b++) {
+				cov[a][b] += (px[i][a] - mean[a]) * (px[i][b] - mean[b]);
+			}
+		}
+	}
+	float axis[3] = {1, 1, 1};
+	for (int it = 0; it < 8; it++) {
+		float nx[3] = {};
+		for (int a = 0; a < 3; a++) {
+			for (int b = 0; b < 3; b++) {
+				nx[a] += cov[a][b] * axis[b];
+			}
+		}
+		const float len = std::sqrt(nx[0] * nx[0] + nx[1] * nx[1] + nx[2] * nx[2]);
+		if (len < 1e-6f) {
+			break;
+		}
+		for (int a = 0; a < 3; a++) {
+			axis[a] = nx[a] / len;
+		}
+	}
+	float lo = 1e9f, hi = -1e9f;
+	for (int i = 0; i < 16; i++) {
+		float t = 0;
+		for (int c = 0; c < 3; c++) {
+			t += (px[i][c] - mean[c]) * axis[c];
+		}
+		lo = std::min(lo, t);
+		hi = std::max(hi, t);
+	}
+	auto to565 = [](const float* f) {
+		const int r = std::clamp(static_cast<int>(std::lround(f[0] * 31.0f / 255.0f)), 0, 31);
+		const int g = std::clamp(static_cast<int>(std::lround(f[1] * 63.0f / 255.0f)), 0, 63);
+		const int b = std::clamp(static_cast<int>(std::lround(f[2] * 31.0f / 255.0f)), 0, 31);
+		return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+	};
+	auto from565 = [](uint16_t c, int* o) {
+		o[0] = ((c >> 11) & 31) * 255 / 31;
+		o[1] = ((c >> 5) & 63) * 255 / 63;
+		o[2] = (c & 31) * 255 / 31;
+	};
+	float e0[3], e1[3];
+	for (int c = 0; c < 3; c++) {
+		e0[c] = mean[c] + axis[c] * hi;
+		e1[c] = mean[c] + axis[c] * lo;
+	}
+	uint16_t c0 = to565(e0), c1 = to565(e1);
+	if (c0 < c1) {
+		std::swap(c0, c1);
+	}
+	uint32_t bits = 0;
+	if (c0 == c1) { // flat block: all index 0
+		bits = 0;
+	} else {
+		int p[4][3];
+		from565(c0, p[0]);
+		from565(c1, p[1]);
+		for (int c = 0; c < 3; c++) {
+			p[2][c] = (2 * p[0][c] + p[1][c]) / 3;
+			p[3][c] = (p[0][c] + 2 * p[1][c]) / 3;
+		}
+		for (int i = 0; i < 16; i++) {
+			int bj = 0, bd = INT32_MAX;
+			for (int j = 0; j < 4; j++) {
+				int d = 0;
+				for (int c = 0; c < 3; c++) {
+					const int t = p[j][c] - px[i][c];
+					d += t * t;
+				}
+				if (d < bd) {
+					bd = d;
+					bj = j;
+				}
+			}
+			bits |= static_cast<uint32_t>(bj) << (i * 2);
+		}
+	}
+	std::memcpy(out, &c0, 2);
+	std::memcpy(out + 2, &c1, 2);
+	std::memcpy(out + 4, &bits, 4);
+}
+
+// Loads an image file, scaled (box filter) to 256x256 RGBA and opaque, then encodes and swizzles it.
+bool BuildIcon(const std::string& path, std::vector<uint8_t>* out, std::vector<uint8_t>* out_bc1) {
+	int   w = 0, h = 0, n = 0;
+	auto* d = stbi_load(path.c_str(), &w, &h, &n, 4);
+	if (d == nullptr || w < 16 || h < 16) {
+		if (d != nullptr) {
+			stbi_image_free(d);
+		}
+		return false;
+	}
+	std::vector<uint8_t> rgba(256 * 256 * 4);
+	for (int y = 0; y < 256; y++) {
+		const int y0 = y * h / 256, y1 = std::max(y0 + 1, (y + 1) * h / 256);
+		for (int x = 0; x < 256; x++) {
+			const int x0 = x * w / 256, x1 = std::max(x0 + 1, (x + 1) * w / 256);
+			uint32_t  acc[4] = {}, cnt = 0;
+			for (int sy = y0; sy < y1; sy++) {
+				for (int sx = x0; sx < x1; sx++) {
+					const uint8_t* p = d + (static_cast<size_t>(sy) * w + sx) * 4;
+					for (int c = 0; c < 4; c++) {
+						acc[c] += p[c];
+					}
+					cnt++;
+				}
+			}
+			uint8_t* o = &rgba[(static_cast<size_t>(y) * 256 + x) * 4];
+			for (int c = 0; c < 3; c++) {
+				o[c] = static_cast<uint8_t>(acc[c] * acc[3] / (cnt * cnt * 255u)); // composited onto black
+			}
+			o[3] = 255;
+		}
+	}
+	stbi_image_free(d);
+	out->assign(ICON_BYTES, 0);
+	out_bc1->assign(ICON_BYTES / 2, 0);
+	for (int by = 0; by < 64; by++) {
+		for (int bx = 0; bx < 64; bx++) {
+			uint8_t blk[16][4];
+			for (int i = 0; i < 16; i++) {
+				std::memcpy(blk[i], &rgba[((static_cast<size_t>(by) * 4 + i / 4) * 256 + bx * 4 + i % 4) * 4], 4);
+			}
+			EncodeBc7Mode6(blk, out->data() + IconBlockOffset(bx, by));
+			EncodeBc1(blk, out_bc1->data() + IconBlockOffsetBc1(bx, by));
+		}
+	}
+	return true;
+}
+
+// Keeps the replaced station's icon showing the song's cover (or the Spotify logo with no song). Called from the
+// watcher; cheap when nothing changed (a 16-byte compare every 250 ms).
+void UpdateIcon(uint64_t mgr, uint32_t hash, FILE* log) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_RADIO_ICON");
+		return v == nullptr || std::strcmp(v, "0") != 0;
+	}();
+	static auto                 next = std::chrono::steady_clock::time_point {};
+	static std::vector<uint8_t> pic, pic_bc1;
+	static std::string          pic_src;
+	static long long            pic_stamp = -1;
+	static uint64_t             last_px   = 0;
+	static bool                 dumped    = false;
+	static int                  verbose   = 3;
+	if (!on || hash == 0 || std::chrono::steady_clock::now() < next) {
+		return;
+	}
+	next = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+
+	const char*       rt    = std::getenv("XDG_RUNTIME_DIR");
+	const std::string cover = std::string(rt != nullptr && *rt != '\0' ? rt : "/tmp") + "/kyty-spotify-cover.jpg";
+	const char*       logo  = std::getenv("KYTY_RADIO_LOGO");
+	struct stat       st {};
+	std::string       src;
+	long long         stamp = 0;
+	if (g_has_song.load() && stat(cover.c_str(), &st) == 0 && st.st_size > 0) {
+		src   = cover;
+		stamp = static_cast<long long>(st.st_mtim.tv_sec) * 1000000000ll + st.st_mtim.tv_nsec;
+	} else if (logo != nullptr && *logo != '\0') {
+		src = logo;
+	} else {
+		return;
+	}
+	if (src != pic_src || stamp != pic_stamp) {
+		std::vector<uint8_t> p, p1;
+		if (!BuildIcon(src, &p, &p1)) {
+			return;
+		}
+		pic.swap(p);
+		pic_bc1.swap(p1);
+		pic_src   = src;
+		pic_stamp = stamp;
+		last_px   = 0; // rewrite
+		std::fprintf(log, "[Icon] picture from %s\n", src.c_str());
+		std::fflush(log);
+	}
+
+	static bool listed = false;
+	if (!listed && g_st_open.load()) {
+		listed = true;
+		ListIconSlots(log);
+	}
+	const uint64_t px = FindIconPixels(mgr, hash, log, verbose > 0);
+	if (verbose > 0) {
+		verbose--;
+	}
+	if (px == 0) {
+		return;
+	}
+	if (!dumped) { // the original, once, to check the swizzle offline
+		dumped = true;
+		const std::string f = std::string(rt != nullptr && *rt != '\0' ? rt : "/tmp") + "/kyty-icon-original.bin";
+		if (FILE* o = std::fopen(f.c_str(), "wb"); o != nullptr) {
+			std::fwrite(reinterpret_cast<const void*>(px), 1, g_icon_bytes.load(), o);
+			std::fclose(o);
+		}
+	}
+	// Rewritten when the picture or the texture changed, or when the game reloaded it (first block differs).
+	const std::vector<uint8_t>& use = g_icon_bytes.load() == 0x8000 ? pic_bc1 : pic;
+	if (px == last_px && std::memcmp(reinterpret_cast<const void*>(px), use.data(), 16) == 0) {
+		return;
+	}
+	std::memcpy(reinterpret_cast<void*>(px), use.data(), use.size());
+	if (px != last_px) {
+		std::fprintf(log, "[Icon] written to 0x%llx (%s)\n", static_cast<unsigned long long>(px), g_icon_bytes.load() == 0x8000 ? "BC1" : "BC7");
+		std::fflush(log);
+	}
+	last_px = px;
+}
+
+// ---- Live label refresh (radio305 notes): the wheel rebuilds a station's label on a queued "focus" script
+// event for listener 0x2C790E9C in the queued-script-event manager [0xE7688E0]. Manager: +0x30 bucket count
+// (low 28 bits), +0x38 buckets of 0x210 bytes = 16 control bytes + 16 slots {u32 key, u32, u32 cap, u32 count,
+// u32 head, u32 tail, u64 ring}; ring of 24-byte events {u32 0x984750E7, u32 list index, u64 list (low half
+// 0x25F3C684), u32 0, u32 7}. A copy of the wheel's own last event is queued (event first, then count/head/tail),
+// only with the wheel open on our station, the queue empty and still, the pad still, once per text change, 0.6 s
+// apart; not served in 2 s = taken back; 2 failures = off.
+constexpr uint64_t RVA_EVENT_MGR    = 0xE7688E0;
+constexpr uint32_t WHEEL_LISTENER   = 0x2C790E9C;
+constexpr uint32_t EVENT_FOCUS      = 0x984750E7;
+constexpr uint32_t EVENT_RADIO_LIST = 0x25F3C684;
+constexpr uint64_t RVA_PAD0         = 0xE063630;
+
+uint64_t FindWheelQueue() {
+	uint64_t mgr = 0, buckets = 0;
+	uint32_t nb  = 0;
+	if (!Peek(g_base + RVA_EVENT_MGR, &mgr) || mgr == 0 || !Peek(mgr + 0x30, &nb) || !Peek(mgr + 0x38, &buckets) || buckets == 0) {
+		return 0;
+	}
+	nb &= 0x0FFFFFFF;
+	for (uint32_t b = 0; b < nb && b < 4096; b++) {
+		for (int k = 0; k < 16; k++) {
+			const uint64_t slot = buckets + b * 0x210ull + 16 + k * 32ull;
+			uint32_t       key  = 0;
+			if (Peek(slot, &key) && key == WHEEL_LISTENER) {
+				return slot;
+			}
+		}
+	}
+	return 0;
+}
+
+void RefreshLabel(FILE* log, bool open_on_ours) {
+	struct Q {
+		uint32_t cap, count, head, tail;
+		uint64_t ring;
+	};
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_RADIO_REFRESH");
+		return v == nullptr || std::strcmp(v, "0") != 0;
+	}();
+	static uint64_t qslot = 0;
+	static int      done_gen = 0, failures = 0, last_tick = 0;
+	static auto     last_post = std::chrono::steady_clock::time_point {}, still_since = last_post, posted_at = last_post;
+	static Q        prev {};
+	static uint32_t prev_pad = 0xFFFFFFFF;
+	static bool     pending  = false;
+	static uint32_t pend_tail = 0;
+	(void)last_tick;
+	const auto now = std::chrono::steady_clock::now();
+	if (!on || failures >= 2) {
+		return;
+	}
+	if (!open_on_ours) {
+		still_since = now;
+		done_gen    = g_text_gen.load(); // a fresh selection builds the label anyway
+		if (!pending) {
+			return;
+		}
+	}
+	if (qslot == 0) {
+		static bool said = false;
+		qslot = FindWheelQueue();
+		if (!said) {
+			said = true;
+			std::fprintf(log, "[Refresh] wheel event queue %s 0x%llx\n", qslot != 0 ? "at" : "not found", static_cast<unsigned long long>(qslot));
+			std::fflush(log);
+		}
+		if (qslot == 0) {
+			return;
+		}
+	}
+	Q q {};
+	if (!Peek(qslot + 8, &q.cap) || !Peek(qslot + 12, &q.count) || !Peek(qslot + 16, &q.head) || !Peek(qslot + 20, &q.tail) ||
+	    !Peek(qslot + 24, &q.ring) || q.cap == 0 || q.cap > 64 || q.ring == 0) {
+		qslot = 0;
+		return;
+	}
+	{
+		static uint32_t seen_tail = 0xFFFFFFFF;
+		if (seen_tail != 0xFFFFFFFF && q.tail != seen_tail && !pending) {
+			for (uint32_t t = seen_tail; t != q.tail; t = (t + 1) % q.cap) {
+				uint32_t e[6] = {};
+				for (int i = 0; i < 6; i++) {
+					Peek(q.ring + t * 24ull + i * 4, &e[i]);
+				}
+				std::fprintf(log, "[Refresh] game event: %08x %08x %08x %08x %08x %08x\n", e[0], e[1], e[2], e[3], e[4], e[5]);
+			}
+			std::fflush(log);
+		}
+		seen_tail = q.tail;
+	}
+	if (pending) {
+		if (q.count == 0 && q.head == q.tail) {
+			pending  = false;
+			failures = 0;
+			std::fprintf(log, "[Refresh] served in %lld ms\n",
+			             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - posted_at).count()));
+			std::fflush(log);
+		} else if (now - posted_at > std::chrono::seconds(2)) {
+			if (q.count == 1 && q.tail == pend_tail) { // still ours alone: take it back
+				const uint32_t back[3] = {0, q.head, q.head};
+				std::memcpy(reinterpret_cast<void*>(qslot + 12), back, sizeof(back));
+			}
+			pending = false;
+			failures++;
+			std::fprintf(log, "[Refresh] not served in 2 s (%d failures)\n", failures);
+			std::fflush(log);
+		}
+		return;
+	}
+	uint32_t pad = 0;
+	Peek(g_base + RVA_PAD0 + 0x30, &pad);
+	if (std::memcmp(&q, &prev, sizeof(Q)) != 0 || pad != prev_pad || (pad & 0x3) != 0) {
+		prev        = q;
+		prev_pad    = pad;
+		still_since = now;
+		return;
+	}
+	const int gen = g_text_gen.load();
+	if (gen == done_gen || now - still_since < std::chrono::milliseconds(150) || now - last_post < std::chrono::milliseconds(600) ||
+	    q.count != 0 || q.head != q.tail) {
+		return;
+	}
+	// The wheel's own last event must select our station.
+	const uint32_t last = (q.tail + q.cap - 1) % q.cap;
+	uint8_t        ev[24];
+	for (int i = 0; i < 24; i += 8) {
+		if (!Peek(q.ring + last * 24ull + i, reinterpret_cast<uint64_t*>(ev + i))) {
+			return;
+		}
+	}
+	uint32_t type = 0, index = 0, list_lo = 0, arg = 0;
+	std::memcpy(&type, ev, 4);
+	std::memcpy(&index, ev + 4, 4);
+	std::memcpy(&list_lo, ev + 8, 4);
+	std::memcpy(&arg, ev + 20, 4);
+	if (type != EVENT_FOCUS || list_lo != EVENT_RADIO_LIST || static_cast<int>(index) != g_target_index.load()) {
+		done_gen = gen;
+		std::fprintf(log, "[Refresh] last wheel event does not match (type 0x%x index %u list 0x%x arg %u); skipped\n", type, index,
+		             list_lo, arg);
+		std::fflush(log);
+		return;
+	}
+	std::memcpy(reinterpret_cast<void*>(q.ring + q.tail * 24ull), ev, 24);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	pend_tail                = (q.tail + 1) % q.cap;
+	const uint32_t upd[3]    = {1, q.head, pend_tail};
+	std::memcpy(reinterpret_cast<void*>(qslot + 12), upd, sizeof(upd));
+	pending   = true;
+	posted_at = now;
+	last_post = now;
+	done_gen  = gen;
+	std::fprintf(log, "[Refresh] focus event queued (index %u)\n", index);
+	std::fflush(log);
+}
+
+// Debug: $XDG_RUNTIME_DIR/kyty-radio-peek.txt lines "addr len" (hex; addr may be "b+RVA" for the eboot base)
+// are answered with a hex dump in kyty-radio-peek.out; the request file is then removed. Read-only.
+void ServePeek() {
+	const char*       rt  = std::getenv("XDG_RUNTIME_DIR");
+	const std::string dir = rt != nullptr ? rt : "/tmp";
+	const std::string in  = dir + "/kyty-radio-peek.txt";
+	FILE*             f   = std::fopen(in.c_str(), "r");
+	if (f == nullptr) {
+		return;
+	}
+	FILE* o = std::fopen((dir + "/kyty-radio-peek.out.tmp").c_str(), "w");
+	char  line[128];
+	while (o != nullptr && std::fgets(line, sizeof(line), f) != nullptr) {
+		char               a[64] = {};
+		unsigned long long len   = 0x40;
+		if (std::sscanf(line, "%63s %llx", a, &len) < 1) {
+			continue;
+		}
+		unsigned long long addr = 0;
+		if (a[0] == 'b' && a[1] == '+') {
+			addr = g_base + std::strtoull(a + 2, nullptr, 16);
+		} else {
+			addr = std::strtoull(a, nullptr, 16);
+		}
+		len = std::min<unsigned long long>(len, 0x1000);
+		std::fprintf(o, "== 0x%llx len 0x%llx\n", addr, len);
+		for (unsigned long long i = 0; i < len; i += 16) {
+			uint64_t v[2] = {};
+			const bool ok = Peek(addr + i, &v[0]) && Peek(addr + i + 8, &v[1]);
+			if (!ok) {
+				std::fprintf(o, "%llx: unreadable\n", addr + i);
+				break;
+			}
+			std::fprintf(o, "%llx: %016llx %016llx\n", addr + i, static_cast<unsigned long long>(v[0]), static_cast<unsigned long long>(v[1]));
+		}
+	}
+	std::fclose(f);
+	std::remove(in.c_str());
+	if (o != nullptr) {
+		std::fclose(o);
+		std::rename((dir + "/kyty-radio-peek.out.tmp").c_str(), (dir + "/kyty-radio-peek.out").c_str());
+	}
+}
+
+// Debug: $XDG_RUNTIME_DIR/kyty-radio-refs.txt holding a hex value starts a background scan of the guest's
+// writable memory for 8-byte words equal to it; results in kyty-radio-refs.out. Read-only (pipe copies).
+void ServeRefs(FILE* log) {
+	static std::atomic<bool> busy {false};
+	const char*       rt  = std::getenv("XDG_RUNTIME_DIR");
+	const std::string dir = rt != nullptr ? rt : "/tmp";
+	const std::string in  = dir + "/kyty-radio-refs.txt";
+	if (busy.load()) {
+		return;
+	}
+	FILE* f = std::fopen(in.c_str(), "r");
+	if (f == nullptr) {
+		return;
+	}
+	unsigned long long want = 0;
+	const int          got  = std::fscanf(f, "%llx", &want);
+	std::fclose(f);
+	std::remove(in.c_str());
+	if (got != 1 || want == 0) {
+		return;
+	}
+	busy = true;
+	std::thread([dir, want, log] {
+		std::vector<std::pair<uint64_t, uint64_t>> rs;
+		if (FILE* m = std::fopen("/proc/self/maps", "r"); m != nullptr) {
+			char line[512];
+			while (std::fgets(line, sizeof(line), m) != nullptr) {
+				unsigned long long a = 0, b = 0;
+				char               perms[8] = {};
+				if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[0] == 'r' && perms[1] == 'w' && a >= 0x100000000ull &&
+				    b <= 0x7E0000000000ull && std::strstr(line, ".so") == nullptr && std::strstr(line, "[") == nullptr) {
+					rs.emplace_back(a, b);
+				}
+			}
+			std::fclose(m);
+		}
+		SafeReader            rd;
+		std::vector<uint64_t> buf((1u << 20) / 8);
+		FILE*                 o = std::fopen((dir + "/kyty-radio-refs.out.tmp").c_str(), "w");
+		int                   n = 0;
+		for (const auto& [a, b]: rs) {
+			for (uint64_t p = a; p < b && n < 200; p += (1u << 20)) {
+				const size_t len = static_cast<size_t>(std::min<uint64_t>(1u << 20, b - p));
+				if (!rd.Read(p, buf.data(), len)) {
+					continue;
+				}
+				for (size_t i = 0; i < len / 8 && n < 200; i++) {
+					if (buf[i] == want) {
+						if (o != nullptr) {
+							std::fprintf(o, "%llx\n", static_cast<unsigned long long>(p + i * 8));
+						}
+						n++;
+					}
+				}
+			}
+		}
+		if (o != nullptr) {
+			std::fclose(o);
+			std::rename((dir + "/kyty-radio-refs.out.tmp").c_str(), (dir + "/kyty-radio-refs.out").c_str());
+		}
+		std::fprintf(log, "[Refs] 0x%llx: %d references\n", want, n);
+		std::fflush(log);
+		busy = false;
+	}).detach();
+}
+
+// Debug: $XDG_RUNTIME_DIR/kyty-radio-find.txt holding a text starts a background scan of guest memory for it
+// as bytes, in upper case and as UTF-16LE; hits (with 48 bytes from 16 before) in kyty-radio-find.out. Read-only.
+void ServeFind(FILE* log) {
+	static std::atomic<bool> busy {false};
+	const char*       rt  = std::getenv("XDG_RUNTIME_DIR");
+	const std::string dir = rt != nullptr ? rt : "/tmp";
+	const std::string in  = dir + "/kyty-radio-find.txt";
+	if (busy.load()) {
+		return;
+	}
+	FILE* f = std::fopen(in.c_str(), "rb");
+	if (f == nullptr) {
+		return;
+	}
+	char   b[128] = {};
+	size_t n      = std::fread(b, 1, sizeof(b) - 1, f);
+	std::fclose(f);
+	std::remove(in.c_str());
+	while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) {
+		b[--n] = 0;
+	}
+	if (n < 4) {
+		return;
+	}
+	std::vector<std::string> pats;
+	pats.emplace_back(b, n);
+	std::string up(b, n);
+	for (char& c: up) {
+		c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+	}
+	pats.push_back(up);
+	std::string w16;
+	for (size_t i = 0; i < n; i++) {
+		w16 += b[i];
+		w16 += '\0';
+	}
+	pats.push_back(w16);
+	std::string u16;
+	for (char c: up) {
+		u16 += c;
+		u16 += '\0';
+	}
+	pats.push_back(u16);
+	busy = true;
+	std::thread([dir, pats, log] {
+		std::vector<std::pair<uint64_t, uint64_t>> rs;
+		if (FILE* m = std::fopen("/proc/self/maps", "r"); m != nullptr) {
+			char line[512];
+			while (std::fgets(line, sizeof(line), m) != nullptr) {
+				unsigned long long a = 0, e = 0;
+				char               perms[8] = {};
+				if (std::sscanf(line, "%llx-%llx %7s", &a, &e, perms) == 3 && perms[0] == 'r' && perms[1] == 'w' && a >= 0x100000000ull &&
+				    e <= 0x7E0000000000ull && std::strstr(line, ".so") == nullptr && std::strstr(line, "[") == nullptr) {
+					rs.emplace_back(a, e);
+				}
+			}
+			std::fclose(m);
+		}
+		SafeReader        rd;
+		const size_t      chunk = 1u << 20;
+		std::vector<char> buf(chunk + 256);
+		FILE*             o   = std::fopen((dir + "/kyty-radio-find.out.tmp").c_str(), "w");
+		int               hits = 0;
+		for (const auto& [a, e]: rs) {
+			for (uint64_t p = a; p < e && hits < 100; p += chunk - 256) { // 256 bytes of overlap
+				const size_t len = static_cast<size_t>(std::min<uint64_t>(chunk, e - p));
+				if (!rd.Read(p, buf.data(), len)) {
+					continue;
+				}
+				for (size_t k = 0; k < pats.size(); k++) {
+					const auto& pt  = pats[k];
+					const char* cur = buf.data();
+					const char* end = buf.data() + len;
+					while (hits < 100) {
+						const void* hit = memmem(cur, static_cast<size_t>(end - cur), pt.data(), pt.size());
+						if (hit == nullptr) {
+							break;
+						}
+						const size_t off = static_cast<size_t>(static_cast<const char*>(hit) - buf.data());
+						if (off >= chunk - 256 && p + chunk < e) { // in the overlap: the next chunk reports it
+							cur = static_cast<const char*>(hit) + 1;
+							continue;
+						}
+						const uint64_t at = p + off;
+						if (o != nullptr) {
+							std::fprintf(o, "%llx kind %zu:", static_cast<unsigned long long>(at), k);
+							uint8_t ctx[48] = {};
+							if (rd.Read(at - 16, ctx, sizeof(ctx))) {
+								for (uint8_t c: ctx) {
+									std::fprintf(o, " %02x", c);
+								}
+							}
+							std::fprintf(o, "\n");
+						}
+						hits++;
+						cur = static_cast<const char*>(hit) + 1;
+					}
+				}
+			}
+		}
+		if (o != nullptr) {
+			std::fclose(o);
+			std::rename((dir + "/kyty-radio-find.out.tmp").c_str(), (dir + "/kyty-radio-find.out").c_str());
+		}
+		std::fprintf(log, "[Find] %d hits\n", hits);
+		std::fflush(log);
+		busy = false;
+	}).detach();
+}
+
+// Debug: $XDG_RUNTIME_DIR/kyty-radio-poke.txt lines "addr text" write the text (plus a NUL) at addr, only
+// if the 64 bytes there are readable; or "addr #hexbytes" writes raw bytes. The request file is then removed.
+void ServePoke(FILE* log) {
+	const char*       rt = std::getenv("XDG_RUNTIME_DIR");
+	const std::string in = std::string(rt != nullptr ? rt : "/tmp") + "/kyty-radio-poke.txt";
+	FILE*             f  = std::fopen(in.c_str(), "r");
+	if (f == nullptr) {
+		return;
+	}
+	char line[256];
+	while (std::fgets(line, sizeof(line), f) != nullptr) {
+		char* sp = std::strchr(line, ' ');
+		if (sp == nullptr) {
+			continue;
+		}
+		*sp                       = 0;
+		const unsigned long long a = std::strtoull(line, nullptr, 16);
+		std::string              v = sp + 1;
+		while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) {
+			v.pop_back();
+		}
+		std::string bytes;
+		if (!v.empty() && v[0] == '#') {
+			for (size_t i = 1; i + 1 < v.size(); i += 2) {
+				bytes += static_cast<char>(std::strtoul(v.substr(i, 2).c_str(), nullptr, 16));
+			}
+		} else {
+			bytes = v;
+			bytes += '\0';
+		}
+		if (a < 0x100000000ull || bytes.size() > 200 || !Readable(a, 64)) {
+			std::fprintf(log, "[Poke] refused 0x%llx\n", a);
+			continue;
+		}
+		std::memcpy(reinterpret_cast<void*>(a), bytes.data(), bytes.size());
+		std::fprintf(log, "[Poke] %zu bytes at 0x%llx\n", bytes.size(), a);
+	}
+	std::fclose(f);
+	std::remove(in.c_str());
+	std::fflush(log);
+}
+
+// ---- The wheel's own copy of the line: on tuning in, the UI copies the line text, upper-cased (markup kept), into
+// one of its elements and never reads the text object again. That copy is found (by content) and rewritten in
+// place on each song change: only if it still holds exactly the previous text, and never past the space the
+// original copy had (its length plus the NUL bytes after it).
+std::mutex  g_ui_lock;
+struct UiCopy {
+	uint64_t    addr = 0;
+	size_t      cap  = 0; // bytes usable, NUL included
+	std::string text;     // what we left there
+};
+std::vector<UiCopy> g_ui;      // every copy of the line found
+std::string         g_ui_want; // the upper-cased line they should show
+std::atomic<bool>   g_ui_busy {false};
+
+std::string GameUpper(const std::string& in) {
+	std::string out = in;
+	for (size_t i = 0; i < out.size(); i++) {
+		const unsigned char c = static_cast<unsigned char>(out[i]);
+		if (c == '~') { // markup such as ~n~ stays as it is
+			const size_t e = out.find('~', i + 1);
+			if (e != std::string::npos) {
+				i = e;
+				continue;
+			}
+		}
+		if (c >= 'a' && c <= 'z') {
+			out[i] = static_cast<char>(c - 32);
+		} else if (c == 0xC3 && i + 1 < out.size()) { // Latin-1 lower case letters in UTF-8
+			const unsigned char d = static_cast<unsigned char>(out[i + 1]);
+			if (d >= 0xA0 && d <= 0xBE && d != 0xB7) {
+				out[i + 1] = static_cast<char>(d - 0x20);
+			}
+			i++;
+		}
+	}
+	return out;
+}
+
+// Fits a padded line into cap bytes (NUL included): drops trailing ~s~ first, then cuts with "...".
+std::string FitLine(std::string w, size_t cap) {
+	while (w.size() + 1 > cap && w.size() >= 3 && w.compare(w.size() - 3, 3, "~s~") == 0) {
+		w.resize(w.size() - 3);
+	}
+	if (w.size() + 1 > cap) {
+		size_t cut = cap > 4 ? cap - 4 : 0;
+		while (cut > 0 && (static_cast<unsigned char>(w[cut]) & 0xC0) == 0x80) {
+			cut--;
+		}
+		w = w.substr(0, cut) + "...";
+	}
+	return w;
+}
+
+// Background: every place in the guest heap holding the upper-cased line (with its NUL).
+void LocateUiCopies(FILE* log, std::string want) {
+	if (g_ui_busy.exchange(true)) {
+		return;
+	}
+	std::thread([log, want] {
+		std::vector<std::pair<uint64_t, uint64_t>> rs;
+		if (FILE* m = std::fopen("/proc/self/maps", "r"); m != nullptr) {
+			char line[512];
+			while (std::fgets(line, sizeof(line), m) != nullptr) {
+				unsigned long long a = 0, e = 0;
+				char               perms[8] = {};
+				if (std::sscanf(line, "%llx-%llx %7s", &a, &e, perms) == 3 && perms[0] == 'r' && perms[1] == 'w' && a >= 0x1000000000ull &&
+				    e <= 0x1400000000ull) {
+					rs.emplace_back(a, e);
+				}
+			}
+			std::fclose(m);
+		}
+		const std::string   pat = want + std::string(1, '\0');
+		SafeReader          rd;
+		const size_t        chunk = 1u << 20;
+		std::vector<char>   buf(chunk);
+		std::vector<UiCopy> found;
+		const auto          t0 = std::chrono::steady_clock::now();
+		for (const auto& [a, e]: rs) {
+			for (uint64_t p = a; p < e && found.size() < 8; p += chunk - 512) {
+				const size_t len = static_cast<size_t>(std::min<uint64_t>(chunk, e - p));
+				if (!rd.Read(p, buf.data(), len)) {
+					continue;
+				}
+				const char* cur = buf.data();
+				while (found.size() < 8) {
+					const void* hit = memmem(cur, static_cast<size_t>(buf.data() + len - cur), pat.data(), pat.size());
+					if (hit == nullptr) {
+						break;
+					}
+					const size_t off = static_cast<size_t>(static_cast<const char*>(hit) - buf.data());
+					cur              = static_cast<const char*>(hit) + 1;
+					if (off >= chunk - 512 && p + chunk < e) {
+						continue; // the next chunk reports it
+					}
+					size_t z = off + pat.size();
+					while (z < len && z < off + pat.size() + 256 && buf[z] == 0) {
+						z++;
+					}
+					UiCopy c;
+					c.addr = p + off;
+					c.cap  = z - off;
+					if (c.cap > pat.size() + 4) {
+						c.cap -= 4; // a margin before whatever follows the NULs
+					} else {
+						c.cap = pat.size();
+					}
+					c.text = want;
+					found.push_back(c);
+				}
+			}
+		}
+		{
+			std::lock_guard lk(g_ui_lock);
+			if (g_ui.empty() && !found.empty()) {
+				g_ui = found;
+			}
+		}
+		for (const auto& c: found) {
+			std::fprintf(log, "[UiLine] copy at 0x%llx (space %zu)\n", static_cast<unsigned long long>(c.addr), c.cap);
+		}
+		std::fprintf(log, "[UiLine] %zu copies found in %.1f s\n", found.size(),
+		             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+		std::fflush(log);
+		g_ui_busy = false;
+	}).detach();
+}
+
+// Called every tick with the line we want: keeps every UI copy equal to it.
+// full: our line as the game copies it (to find the copies); line: what they must hold now.
+void UpdateUiCopy(FILE* log, const std::string& full, const std::string& line, bool tuned_ours) {
+	static auto       next_locate = std::chrono::steady_clock::time_point {};
+	static int64_t    seen_event  = 0;
+	const std::string up          = GameUpper(line);
+	std::lock_guard   lk(g_ui_lock);
+	// A new copy may exist (label built, show started): look again 1 s later, once the copy is made.
+	if (const int64_t ev = g_copy_event_ms.load(); ev != seen_event && NowMs() - ev > 1000 && !g_ui_busy.load()) {
+		seen_event = ev;
+		g_ui.clear();
+		next_locate = {};
+	}
+	if (g_ui.empty()) {
+		if (tuned_ours && !full.empty() && !g_ui_busy.load() && std::chrono::steady_clock::now() > next_locate) {
+			next_locate = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			g_ui_want   = GameUpper(full);
+			LocateUiCopies(log, g_ui_want);
+		}
+		return;
+	}
+	if (up == g_ui_want) {
+		return;
+	}
+	g_ui_want = up;
+	for (auto it = g_ui.begin(); it != g_ui.end();) {
+		// Still exactly what we left there?
+		if (!Readable(it->addr, it->cap) ||
+		    std::memcmp(reinterpret_cast<const void*>(it->addr), it->text.c_str(), it->text.size() + 1) != 0) {
+			std::fprintf(log, "[UiLine] copy at 0x%llx changed; dropped\n", static_cast<unsigned long long>(it->addr));
+			it = g_ui.erase(it);
+			continue;
+		}
+		const std::string w = FitLine(up, it->cap);
+		std::vector<char> bytes(std::max(it->text.size(), w.size()) + 1, '\0');
+		std::memcpy(bytes.data(), w.data(), w.size());
+		std::memcpy(reinterpret_cast<void*>(it->addr), bytes.data(), bytes.size());
+		it->text = w;
+		std::fprintf(log, "[UiLine] rewrote 0x%llx: \"%.60s\"\n", static_cast<unsigned long long>(it->addr), w.c_str());
+		++it;
+	}
+	std::fflush(log);
+}
+
+// ---- Text lookup hook: the wheel's bottom line on a talk station is the text "<marker>A" of the segment playing.
+// Only WKTT's show segment has one, so in ads and the rest the line was empty. The game's lookup (0x8BE9B30,
+// (u32 store, u32 hash) -> text object or 0) is wrapped: a miss for a "<n>A" hash while the replaced station is
+// tuned and on returns our line's text object. Everything else is the game's answer.
+// Text by hash: 0x1F6B340 (u64 handle*, u32 hash, u32, u64) -> text object or 0; it checks the text map and then
+// every loaded text store (each through 0x8BE9B30), so 0 means the text exists nowhere.
+constexpr uint64_t RVA_TEXT_LOOKUP = 0x1F6B340;
+using LookupFn                     = uint64_t KYTY_SYSV_ABI (*)(uint64_t, uint32_t, uint32_t, uint64_t);
+uint64_t                         g_lookup_tramp = 0;
+std::atomic<uint64_t>            g_lookup_subst {0};
+
+
+// Diagnostics: the last 1024 lookups made while the replaced station is tuned (lock-free ring).
+struct LookupRec {
+	uint32_t store, hash;
+	uint64_t result;
+	int64_t  ms;
+	uint64_t caller; // module-relative return address
+};
+std::atomic<int>      g_hook_mode {0}; // 0: never substitute (substituting made a game loop spin); 1, 2: tests
+constexpr uint64_t    WHEEL_LABEL_CALLER = 0x3E7AEC4; // the wheel's label code (module-relative return address)
+constexpr uint32_t    SHOW_LINE_HASH     = 0x75224C64; // "3102A": WKTT's show line, the only segment with one
+std::atomic<uint32_t> g_wheel_missing {0};             // a text the wheel asked for that exists nowhere
+std::atomic<uint64_t> g_hook_only_caller {0}; // if set (module-relative), substitute only for this caller
+LookupRec             g_lrec[1024];
+std::atomic<uint32_t> g_lrec_n {0};
+std::atomic<bool>     g_lrec_on {false};
+
+// WKTT's two shows, 3101 (Richard Bastion) and 3102 (Brick). "<n>A"/"<n>S" are artist and title of what plays on
+// EVERY station (n = 31xx is WKTT, 1001.. to 15102 the others and the podcasts), so only these are ours to empty.
+constexpr uint32_t WKTT_SOUND_ID    = 33;
+constexpr uint32_t kWkttShowTexts[] = {0x65EF30EE, 0xE43AAB83, SHOW_LINE_HASH, 0x4B907935}; // 3101A, 3101S, 3102A, 3102S
+constexpr char     kEmptyLine[]     = "";
+
+bool IsWkttShowText(uint32_t hash) {
+	return std::find(std::begin(kWkttShowTexts), std::end(kWkttShowTexts), hash) != std::end(kWkttShowTexts);
+}
+
+uint64_t KYTY_SYSV_ABI TextLookupHook(uint64_t handle, uint32_t hash, uint32_t flags, uint64_t extra) {
+	const uint64_t r     = reinterpret_cast<LookupFn>(g_lookup_tramp)(handle, hash, flags, extra);
+	const uint32_t store = flags;
+	// Only labels built with the radio on count (off, the wheel builds it without the line whatever the segment).
+	if (reinterpret_cast<uint64_t>(__builtin_return_address(0)) - g_base == WHEEL_LABEL_CALLER && g_st_on.load(std::memory_order_relaxed)) {
+		if (hash == g_target_hash.load(std::memory_order_relaxed)) { // the wheel builds our station's label
+			g_label_line.store(false, std::memory_order_relaxed);
+			g_label_ms.store(NowMs(), std::memory_order_relaxed);
+		} else if (hash == SHOW_LINE_HASH || (r != 0 && r == g_line_obj_for_hook.load(std::memory_order_relaxed))) {
+			// ... and it shows our line (its segment has one)
+			g_label_line.store(true, std::memory_order_relaxed);
+			g_copy_event_ms.store(NowMs(), std::memory_order_relaxed);
+		}
+	}
+	// WKTT's show names are emptied for good the first time anyone asks for them. Not only while WKTT is tuned: the wheel
+	// can ask just before that, and it keeps the copy it made. Mission names and other stations' songs stay as they are.
+	if (r != 0 && IsWkttShowText(hash) && g_target.load(std::memory_order_relaxed) == WKTT_SOUND_ID &&
+	    *reinterpret_cast<const volatile uint64_t*>(r) == g_base + RVA_TEXT_VT && r != g_name_obj.load(std::memory_order_relaxed)) {
+		if (hash == SHOW_LINE_HASH) {
+			g_show_obj.store(r, std::memory_order_relaxed); // the memory scan finds it by its text, gone from now on
+		}
+		const char* cur = *reinterpret_cast<const char* const volatile*>(r + 8);
+		if (cur != nullptr && *cur != '\0') {
+			__atomic_store_n(reinterpret_cast<uint64_t*>(r + 8), reinterpret_cast<uint64_t>(&kEmptyLine[0]), __ATOMIC_SEQ_CST);
+		}
+	}
+	// The radio HUD polls the current segment's line (caller 0x6D1096B, ~6 times a second): when WKTT's show
+	// starts, it makes a new copy of our line, which must be found (and emptied if the name holds the song).
+	if (reinterpret_cast<uint64_t>(__builtin_return_address(0)) - g_base == 0x6D1096Bu) {
+		static std::atomic<uint32_t> last_seg {0};
+		if (last_seg.exchange(hash, std::memory_order_relaxed) != hash && hash == SHOW_LINE_HASH) {
+			g_copy_event_ms.store(NowMs(), std::memory_order_relaxed);
+		}
+	}
+	if (g_lrec_on.load(std::memory_order_relaxed)) {
+		const uint32_t i = g_lrec_n.fetch_add(1, std::memory_order_relaxed) & 1023u;
+		g_lrec[i]        = {store, hash, r, NowMs(), reinterpret_cast<uint64_t>(__builtin_return_address(0)) - g_base};
+	}
+	if (r != 0) {
+		return r;
+	}
+	const uint64_t obj  = g_line_obj_for_hook.load(std::memory_order_relaxed);
+	const int mode = g_hook_mode.load(std::memory_order_relaxed);
+	if (obj == 0 || mode == 0 || (hash == 0 && mode < 2)) { // hash 0 = no text wanted
+		return r;
+	}
+	if (const uint64_t only = g_hook_only_caller.load(std::memory_order_relaxed);
+	    only != 0 && reinterpret_cast<uint64_t>(__builtin_return_address(0)) - g_base != only) {
+		return r;
+	}
+	// The replaced station tuned and the radio on (plain reads of live game data).
+	const uint64_t mgr = *reinterpret_cast<const volatile uint64_t*>(g_base + RVA_RADIO_MGR);
+	if (mgr == 0 || *reinterpret_cast<const volatile uint8_t*>(mgr + MGR_RADIO_ON) != 1) {
+		return r;
+	}
+	const uint64_t st = *reinterpret_cast<const volatile uint64_t*>(mgr + MGR_TUNED);
+	if (st == 0 || *reinterpret_cast<const volatile uint16_t*>(st + ST_SOUND_ID) != g_target.load(std::memory_order_relaxed)) {
+		return r;
+	}
+	g_lookup_subst.fetch_add(1, std::memory_order_relaxed);
+	return obj;
+}
+
+void InstallLookupHook(FILE* log) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_RADIO_LOOKUP");
+		return v == nullptr || std::strcmp(v, "0") != 0;
+	}();
+	if (!on) {
+		return;
+	}
+
+	auto* fn = reinterpret_cast<uint8_t*>(g_base + RVA_TEXT_LOOKUP);
+	// push rbp / mov rbp,rsp / push r15 / push r14 / push r13 / push r12 (12 bytes) then push rbx / sub rsp,0x48:
+	// checks this game version.
+	static const uint8_t expect[12] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
+	uint8_t              cur[14]    = {};
+	for (int i = 0; i < 14; i++) {
+		if (!Peek(reinterpret_cast<uint64_t>(fn) + i, &cur[i])) {
+			return;
+		}
+	}
+	if (std::memcmp(cur, expect, 12) != 0 || cur[12] != 0x53 || cur[13] != 0x48) {
+		std::fprintf(log, "[Lookup] unexpected code at the text lookup; not hooked\n");
+		std::fflush(log);
+		return;
+	}
+	// Trampoline: the 12 bytes, then jmp [rip] to fn+12.
+	void* t = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (t == MAP_FAILED) {
+		return;
+	}
+	auto* tp = static_cast<uint8_t*>(t);
+	std::memcpy(tp, expect, 12);
+	tp[12] = 0xFF;
+	tp[13] = 0x25;
+	std::memset(tp + 14, 0, 4);
+	const uint64_t back = reinterpret_cast<uint64_t>(fn) + 12;
+	std::memcpy(tp + 18, &back, 8);
+	g_lookup_tramp = reinterpret_cast<uint64_t>(tp);
+	// Patch: mov rax, hook / jmp rax. A 2-byte self-jump first, so no thread runs half a patch.
+	const uint64_t page = reinterpret_cast<uint64_t>(fn) & ~0xFFFull;
+	if (mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+		std::fprintf(log, "[Lookup] mprotect failed (%d); not hooked\n", errno);
+		std::fflush(log);
+		return;
+	}
+	uint8_t patch[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+	const uint64_t h  = reinterpret_cast<uint64_t>(&TextLookupHook);
+	std::memcpy(patch + 2, &h, 8);
+	__atomic_store_n(reinterpret_cast<uint16_t*>(fn), static_cast<uint16_t>(0xFEEB), __ATOMIC_SEQ_CST); // jmp $
+	std::memcpy(fn + 2, patch + 2, 10);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	__atomic_store_n(reinterpret_cast<uint16_t*>(fn), static_cast<uint16_t>(0xB848), __ATOMIC_SEQ_CST);
+	// The page stays rwx, as Kyty maps the game image: r-x here split the mapping and BC Trainer refused the game.
+	std::fprintf(log, "[Lookup] text-by-hash hooked: a text missing everywhere on station %u shows our line\n", g_target.load());
+	std::fflush(log);
+}
+
+// ---- Adding a text to the game's text store tables (data only): store slot i -> [[pool + i*stride]] = header
+// {u32 group count, .., +8 groups}; group = 16 control bytes + 16 entries {u32 hash, u32, u64 text object};
+// group index (hash >> 7) & (count-1), control byte hash & 0x7F, negative = free; probing goes to the next
+// group and stops at the first group with a free byte (as the game's 0x8BE9B30 does).
+constexpr uint64_t RVA_STORE_COUNT  = 0xE76B244;
+constexpr uint64_t RVA_STORE_BITMAP = 0xE76B258;
+constexpr uint64_t RVA_STORE_POOL   = 0xE76B238;
+constexpr uint64_t RVA_STORE_STRIDE = 0xE76B240;
+
+uint64_t StoreHeader(uint32_t idx) {
+	uint32_t count = 0, stride = 0;
+	uint64_t bitmap = 0, pool = 0, p = 0, hdr = 0;
+	uint8_t  bits = 0;
+	if (!Peek(g_base + RVA_STORE_COUNT, &count) || idx >= count || !Peek(g_base + RVA_STORE_BITMAP, &bitmap) || bitmap == 0 ||
+	    !Peek(bitmap + idx / 8, &bits) || ((bits >> (idx & 7)) & 1) == 0 || !Peek(g_base + RVA_STORE_POOL, &pool) || pool == 0 ||
+	    !Peek(g_base + RVA_STORE_STRIDE, &stride) || !Peek(pool + static_cast<uint64_t>(idx) * stride, &p) || p == 0 || !Peek(p, &hdr)) {
+		return 0;
+	}
+	return hdr;
+}
+
+// Returns the entry address holding hash (0 if absent); *free_slot gets where it would go.
+uint64_t StoreFind(uint64_t hdr, uint32_t hash, uint64_t* free_ctrl, uint64_t* free_entry) {
+	uint32_t n      = 0;
+	uint64_t groups = 0;
+	if (hdr == 0 || !Peek(hdr, &n) || n == 0 || (n & (n - 1)) != 0 || n > (1u << 20) || !Peek(hdr + 8, &groups) || groups == 0) {
+		return 0;
+	}
+	uint32_t g = (hash >> 7) & (n - 1);
+	for (uint32_t step = 0; step < n && step < 64; step++, g = (g + 1) & (n - 1)) {
+		const uint64_t grp = groups + static_cast<uint64_t>(g) * 0x110;
+		uint8_t        ctrl[16];
+		for (int k = 0; k < 16; k++) {
+			if (!Peek(grp + k, &ctrl[k])) {
+				return 0;
+			}
+		}
+		for (int k = 0; k < 16; k++) {
+			uint32_t h = 0;
+			if (ctrl[k] == (hash & 0x7F) && Peek(grp + 0x10 + k * 16ull, &h) && h == hash) {
+				return grp + 0x10 + k * 16ull;
+			}
+		}
+		for (int k = 0; k < 16; k++) {
+			if ((ctrl[k] & 0x80) != 0) {
+				if (free_ctrl != nullptr) {
+					*free_ctrl  = grp + k;
+					*free_entry = grp + 0x10 + k * 16ull;
+				}
+				return 0;
+			}
+		}
+	}
+	return 0;
+}
+
+// Adds hash -> obj to the store that holds the wheel's "~1~" template (hash 0x22509B7E), once per hash.
+void AddWheelText(FILE* log, uint32_t hash, uint64_t obj) {
+	static std::vector<uint32_t> done;
+	static uint32_t              store = 0xFFFFFFFF;
+	if (hash == 0 || obj == 0 || std::find(done.begin(), done.end(), hash) != done.end()) {
+		return;
+	}
+	done.push_back(hash);
+	uint32_t count = 0;
+	Peek(g_base + RVA_STORE_COUNT, &count);
+	if (store == 0xFFFFFFFF) {
+		for (uint32_t i = 0; i < count && i < 0x10000; i++) {
+			if (StoreFind(StoreHeader(i), 0x22509B7Eu, nullptr, nullptr) != 0) {
+				store = i;
+				break;
+			}
+		}
+	}
+	const uint64_t hdr = store != 0xFFFFFFFF ? StoreHeader(store) : 0;
+	uint64_t       fc = 0, fe = 0;
+	if (hdr == 0 || StoreFind(hdr, hash, &fc, &fe) != 0 || fc == 0) {
+		std::fprintf(log, "[Text] 0x%08x not added (store %d, header 0x%llx)\n", hash, static_cast<int>(store),
+		             static_cast<unsigned long long>(hdr));
+		std::fflush(log);
+		return;
+	}
+	*reinterpret_cast<volatile uint32_t*>(fe)     = hash;
+	*reinterpret_cast<volatile uint32_t*>(fe + 4) = 0;
+	*reinterpret_cast<volatile uint64_t*>(fe + 8) = obj;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	*reinterpret_cast<volatile uint8_t*>(fc) = static_cast<uint8_t>(hash & 0x7F);
+	std::fprintf(log, "[Text] added 0x%08x -> our line to text store %u (entry 0x%llx)\n", hash, store,
+	             static_cast<unsigned long long>(fe));
+	std::fflush(log);
+}
+
+int TargetWheelPos(uint64_t mgr) {
+	uint32_t n = 0;
+	if (!Peek(mgr + MGR_STATION_CNT, &n) || n == 0 || n > 512) {
+		return -1;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		uint64_t st = 0, asset = 0;
+		uint16_t id = 0;
+		uint32_t pos = 0;
+		if (Peek(mgr + MGR_STATIONS + i * 8ull, &st) && st != 0 && Peek(st + ST_SOUND_ID, &id) &&
+		    id == g_target.load() && Peek(st + ST_ASSET, &asset) && asset != 0 && Peek(asset + ASSET_WHEEL_POS, &pos)) {
+			uint32_t h = 0;
+			if (Peek(asset + ASSET_NAME_HASH, &h) && h != 0) {
+				g_target_hash = h;
+			}
+			g_target_index = static_cast<int>(i);
+			return static_cast<int>(pos / 1000);
+		}
+	}
+	return -1;
+}
+
+void Watch() {
+	FILE* log = OpenLog();
+	if (log == nullptr) {
+		return;
+	}
+	std::fprintf(log, "[Radio] watch on, eboot base 0x%llx size 0x%llx\n", static_cast<unsigned long long>(g_base),
+	             static_cast<unsigned long long>(g_size));
+	std::fflush(log);
+	const bool spotify = g_mode_spotify;
+	Tuned last;
+	bool  first     = true;
+	bool  on_target = false;
+	int   tick      = 0;
+	int   target_pos = -1;
+	bool  was_open  = false;
+	for (;;) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		if (spotify) {
+			const Tuned w = ReadTuned();
+			if (w.mgr != 0) {
+				if (target_pos < 0 && (tick % 30) == 0) {
+					target_pos = TargetWheelPos(w.mgr);
+					if (target_pos >= 0) {
+						std::fprintf(log, "[Radio] station %u is at wheel position %d\n", g_target.load(), target_pos);
+						std::fflush(log);
+					}
+				}
+				uint32_t wc = 0;
+				Peek(w.mgr + MGR_WHEEL_CNT, &wc);
+				const bool open = WheelOpen(w.mgr, log);
+				if (open != was_open) {
+					was_open = open;
+					if (open) {
+						g_open_at_ms = NowMs();
+					}
+					std::fprintf(log, "[Radio] wheel %s\n", open ? "open" : "closed");
+					std::fflush(log);
+				}
+				static int scan_wait = -1;
+				static const bool scan_on = [] {
+					const char* v = std::getenv("KYTY_RADIO_SCAN");
+					return v == nullptr || std::strcmp(v, "0") != 0;
+				}();
+				// Once the station list is loaded (~10 s in), and again a minute later if the name object went away.
+				static auto last_scan = std::chrono::steady_clock::time_point {};
+				if (scan_on && scan_wait < 0 && g_target_hash.load() != 0 && g_name_obj.load() == 0 &&
+				    std::chrono::steady_clock::now() - last_scan > std::chrono::seconds(60)) {
+					scan_wait = 330;
+				}
+				// The show's line exists once the station plays: look for it 2 s after tuning in.
+				if (scan_on && scan_wait < 0 && g_show_obj.load() == 0 && w.sound_id == g_target.load() && w.radio_on == 1 &&
+				    std::chrono::steady_clock::now() - last_scan > std::chrono::seconds(30)) {
+					scan_wait = 66;
+				}
+				if (scan_wait > 0 && --scan_wait == 0) {
+					scan_wait            = -1;
+					last_scan            = std::chrono::steady_clock::now();
+					const uint32_t h     = g_target_hash.load();
+					std::thread([log, h]() { ScanTexts(log, h); }).detach();
+				}
+				static const bool dump_on = [] {
+					const char* v = std::getenv("KYTY_RADIO_DUMP");
+					return v != nullptr && std::strcmp(v, "1") == 0;
+				}();
+				if (dump_on && open) { // which manager fields change while the wheel is browsed
+					static uint64_t prev[0x1200 / 8] = {};
+					static bool     have = false;
+					uint64_t        cur[0x1200 / 8];
+					bool            ok = true;
+					for (size_t i = 0; i < std::size(cur) && ok; i++) {
+						ok = Peek(w.mgr + i * 8, &cur[i]);
+					}
+					if (ok) {
+						if (have) {
+							int n = 0;
+							for (size_t i = 0; i < std::size(cur); i++) {
+								if (cur[i] != prev[i] && n < 24) {
+									std::fprintf(log, "[Dump] +0x%03zx: 0x%llx -> 0x%llx\n", i * 8,
+									             static_cast<unsigned long long>(prev[i]), static_cast<unsigned long long>(cur[i]));
+									n++;
+								}
+							}
+							if (n > 0) {
+								std::fprintf(log, "[Dump] ---- tuned=%u\n", w.sound_id);
+								std::fflush(log);
+							}
+						}
+						std::memcpy(prev, cur, sizeof(cur));
+						have = true;
+					}
+				}
+				UpdateTexts(log);
+				if (w.sound_id == g_target.load() && w.hash != 0) {
+					g_target_hash = w.hash;
+				}
+				g_lrec_on = w.radio_on == 1 && w.sound_id == g_target.load();
+
+				{ // $XDG_RUNTIME_DIR/kyty-radio-hook.txt: "<mode> [caller hex]" (read and removed)
+					const char*       rt = std::getenv("XDG_RUNTIME_DIR");
+					const std::string f  = std::string(rt != nullptr ? rt : "/tmp") + "/kyty-radio-hook.txt";
+					if (FILE* q = std::fopen(f.c_str(), "r"); q != nullptr) {
+						int                mode   = 1;
+						unsigned long long caller = 0;
+						const int          got    = std::fscanf(q, "%d %llx", &mode, &caller);
+						std::fclose(q);
+						std::remove(f.c_str());
+						if (got >= 1) {
+							g_hook_mode        = mode;
+							g_hook_only_caller = got >= 2 ? caller : 0;
+							std::fprintf(log, "[Lookup] mode %d, caller 0x%llx\n", mode, caller);
+							std::fflush(log);
+						}
+					}
+				}
+				{
+					const char*       rt = std::getenv("XDG_RUNTIME_DIR");
+					const std::string d  = rt != nullptr ? rt : "/tmp";
+					if (FILE* q = std::fopen((d + "/kyty-radio-lookups.txt").c_str(), "r"); q != nullptr) {
+						std::fclose(q);
+						std::remove((d + "/kyty-radio-lookups.txt").c_str());
+						if (FILE* o = std::fopen((d + "/kyty-radio-lookups.out").c_str(), "w"); o != nullptr) {
+							const uint32_t n   = g_lrec_n.load();
+							const uint32_t cnt = n < 1024 ? n : 1024;
+							for (uint32_t k = 0; k < cnt; k++) {
+								const LookupRec& e = g_lrec[(n - cnt + k) & 1023u];
+								std::fprintf(o, "%lld store %u hash %08x -> %llx caller %llx\n", static_cast<long long>(e.ms), e.store, e.hash,
+								             static_cast<unsigned long long>(e.result), static_cast<unsigned long long>(e.caller));
+							}
+							std::fprintf(o, "now %lld total %u\n", static_cast<long long>(NowMs()), n);
+							std::fclose(o);
+						}
+					}
+				}
+				UpdateIcon(w.mgr, g_target_hash.load(), log);
+				{
+					static uint64_t said = 0;
+					const uint64_t  n    = g_lookup_subst.load();
+					if (n != said) {
+						said = n;
+						std::fprintf(log, "[Lookup] our line given for a missing segment line (%llu times)\n", static_cast<unsigned long long>(n));
+						std::fflush(log);
+					}
+				}
+				RefreshLabel(log, open && w.radio_on == 1 && w.sound_id == g_target.load());
+				{ // live gain: $XDG_RUNTIME_DIR/kyty-radio-gain.txt ("1.8"); levels to the log every 10 s
+					static int64_t next_lvl = 0;
+					const char*    rt       = std::getenv("XDG_RUNTIME_DIR");
+					const std::string gf    = std::string(rt != nullptr ? rt : "/tmp") + "/kyty-radio-gain.txt";
+					if (FILE* f = std::fopen(gf.c_str(), "r"); f != nullptr) {
+						float v = 0;
+						if (std::fscanf(f, "%f", &v) == 1 && v > 0.05f && v < 8.0f && v != g_gain.load()) {
+							g_gain = v;
+							std::fprintf(log, "[Inject] gain %.2f\n", v);
+						}
+						std::fclose(f);
+					}
+					if (NowMs() > next_lvl) {
+						next_lvl = NowMs() + 10000;
+						const uint64_t on = g_lvl_ours_n.exchange(0), os = g_lvl_ours_sq.exchange(0);
+						const uint64_t gn = g_lvl_game_n.exchange(0), gs = g_lvl_game_sq.exchange(0);
+						auto db = [](uint64_t sq, uint64_t n) { return n == 0 ? -99.0 : 10.0 * std::log10(sq / 1e9 / n + 1e-12); };
+						if (on != 0 || gn != 0) {
+							std::fprintf(log, "[Level] spotify %.1f dB (gain %.2f) | other stations %.1f dB | underruns %u\n", db(os, on),
+							             g_gain.load(), db(gs, gn), g_underruns.load());
+							std::fflush(log);
+						}
+					}
+				}
+				ServePeek();
+				ServeRefs(log);
+				ServeFind(log);
+				ServePoke(log);
+				{
+					std::string ln, full;
+					{
+						std::lock_guard lk(g_line_lock);
+						ln = g_line_now;
+					}
+					full = ln;
+					// The wheel shows its copy of the line even when the segment has none (then the song is in the
+					// name): empty it then. A label being built (last 300 ms) keeps the previous decision.
+					static bool has_line = false;
+					if (NowMs() - g_label_ms.load() > 300) {
+						has_line = g_label_line.load();
+					}
+					if (!has_line) {
+						ln.clear();
+					}
+					UpdateUiCopy(log, full, ln, w.radio_on == 1 && w.sound_id == g_target.load());
+				}
+				g_st_on     = w.radio_on == 1;
+				g_st_open   = open;
+				g_st_tuned  = w.station != 0 ? static_cast<int>(w.wheel / 1000) : -1;
+				g_st_target = target_pos;
+				g_st_count  = static_cast<int>(wc);
+				g_st_active = true;
+			} else {
+				g_st_active = false;
+			}
+		}
+		if (++tick % 8 != 0) {
+			continue; // the rest every 240 ms
+		}
+		if (spotify && !g_hooked) {
+			TryInstallHook(log);
+		}
+		static bool lookup_done = false;
+		if (spotify && g_hooked && !lookup_done) { // the module is loaded and verified by now
+			lookup_done = true;
+			InstallLookupHook(log);
+		}
+		if (spotify) {
+			const Tuned now = ReadTuned();
+			// The station must really be playing: its wave player makes blocks (getting into a car with the radio
+			// off leaves it "on" and tuned, but silent).
+			static uint64_t last_blocks = 0;
+			static auto     last_audio  = std::chrono::steady_clock::time_point {};
+			const uint64_t  blocks      = g_silenced.load();
+			if (blocks != last_blocks) {
+				last_blocks = blocks;
+				last_audio  = std::chrono::steady_clock::now();
+			}
+			const bool audible = std::chrono::steady_clock::now() - last_audio < std::chrono::milliseconds(600);
+			const bool want    = g_inject.load() ? audible : now.radio_on == 1 && now.sound_id == g_target.load() && audible;
+			if (want != on_target) {
+				on_target = want;
+				Playerctl(want ? "play" : "pause");
+				std::fprintf(log, "[Radio] %s -> Spotify %s (muted blocks so far %llu)\n", want ? "station tuned" : "station left",
+				             want ? "play" : "pause", static_cast<unsigned long long>(g_silenced.load()));
+				std::fflush(log);
+			}
+		}
+		g_peek_fail   = 0;
+		const Tuned t = ReadTuned();
+		const int   fails = g_peek_fail;
+		if (!first && t == last) {
+			continue;
+		}
+		first = false;
+		last  = t;
+		struct timespec ts {};
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		std::fprintf(log,
+		             "%lld.%03ld [Radio] mgr=0x%llx on=%u station=0x%llx sound_id=%u hash=0x%08x wheel=%u fails=%d\n",
+		             static_cast<long long>(ts.tv_sec), ts.tv_nsec / 1000000, static_cast<unsigned long long>(t.mgr),
+		             t.radio_on, static_cast<unsigned long long>(t.station), t.sound_id, t.hash, t.wheel, fails);
+		std::fflush(log);
+	}
+}
+
+// The song's cover, for the station's icon: $XDG_RUNTIME_DIR/kyty-spotify-cover.jpg, new at each song.
+void CoverThread() {
+	const char*       rt    = std::getenv("XDG_RUNTIME_DIR");
+	const std::string cover = std::string(rt != nullptr && *rt != '\0' ? rt : "/tmp") + "/kyty-spotify-cover.jpg";
+	const std::string tmp   = cover + ".part";
+	const std::string host  = "https://i.scdn.co/image/"; // only Spotify's own image host, only plain characters
+	std::string       last;
+	auto              retry_at = std::chrono::steady_clock::time_point {};
+	for (;;) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		const char* q[] = {"playerctl", "-p", "spotify", "metadata", "--format", "{{mpris:artUrl}}", nullptr};
+		std::string url;
+		if (std::chrono::steady_clock::now() < retry_at || !Capture(q, &url)) {
+			continue;
+		}
+		while (!url.empty() && (url.back() == '\n' || url.back() == '\r')) {
+			url.pop_back();
+		}
+		if (url == last || url.size() > 200 || url.size() <= host.size() || url.compare(0, host.size(), host) != 0 ||
+		    !std::all_of(url.begin() + static_cast<long>(host.size()), url.end(), [](unsigned char c) { return std::isalnum(c) != 0; })) {
+			continue;
+		}
+		std::string small = url; // the 640 px cover's id -> the 300 px one (the icon is 256)
+		if (const auto at = small.find("ab67616d0000b273"); at != std::string::npos) {
+			small.replace(at, 16, "ab67616d00001e02");
+		}
+		unlink(tmp.c_str());
+		const char* c[] = {"curl", "-fsSL", "--max-time", "6", "-o", tmp.c_str(), small.c_str(), nullptr};
+		std::string none;
+		CaptureBig(c, &none, 4096, 8000);
+		struct stat st {};
+		if (stat(tmp.c_str(), &st) == 0 && st.st_size > 0 && std::rename(tmp.c_str(), cover.c_str()) == 0) {
+			last = url;
+		} else {
+			retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		}
+	}
+}
+
+// Waits for the game in memory (Kyty maps its image at 0x900000000), checks that it is the version we know, then starts.
+void WaitForGame() {
+	constexpr uint64_t base       = 0x900000000;
+	constexpr uint64_t image_size = 0x8F6C000; // code
+	constexpr uint8_t  code[14]   = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48};
+	struct Bytes {
+		uint8_t b[14];
+	};
+	for (int i = 0; i < 900; i++) { // 3 minutes
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		Bytes    now {};
+		uint64_t slot = 0;
+		// The text lookup's first bytes, and a vtable entry that is right only once the image is relocated.
+		if (Peek(base + RVA_TEXT_LOOKUP, &now) && std::memcmp(now.b, code, sizeof(code)) == 0 && Peek(base + RVA_WAVE_VTABLE, &slot) &&
+		    slot == base + RVA_GENERATEFRAME) {
+			g_base = base;
+			g_size = image_size;
+			if (g_mode_spotify) {
+				std::thread(CoverThread).detach();
+			}
+			Watch();
+			return;
+		}
+	}
+	if (FILE* log = OpenLog(); log != nullptr) {
+		std::fprintf(log, "[Radio] GTA VI 01.002.001 not found in memory: the mod stays off, nothing was changed\n");
+		std::fclose(log);
+	}
+}
+
+// Every program the launcher script runs loads this library too: only an emulator that runs a game goes on.
+bool IsGameProcess() {
+	char          exe[4096] = {};
+	const ssize_t n         = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+	const char*   name      = n > 0 ? std::strrchr(exe, '/') : nullptr;
+	if (name == nullptr || std::strncmp(name, "/kyty_emulator", 14) != 0) {
+		return false;
+	}
+	FILE* f = std::fopen("/proc/self/cmdline", "r");
+	if (f == nullptr) {
+		return false;
+	}
+	std::string args;
+	char        b[1024];
+	size_t      got = 0;
+	while ((got = std::fread(b, 1, sizeof(b), f)) > 0) {
+		args.append(b, got);
+	}
+	std::fclose(f);
+	return args.find(std::string("\0--game\0", 8)) != std::string::npos;
+}
+
+__attribute__((constructor)) void OnLoad() {
+	if (!IsGameProcess()) {
+		return;
+	}
+	const char* m = std::getenv("KYTY_RADIO_MOD");
+	if ((m != nullptr && std::strcmp(m, "0") == 0) || g_started.exchange(true)) {
+		return;
+	}
+	g_mode_spotify = m == nullptr || std::strcmp(m, "watch") != 0;
+	if (const char* t = std::getenv("KYTY_RADIO_TARGET"); t != nullptr && *t != '\0') {
+		g_target = static_cast<uint32_t>(std::strtoul(t, nullptr, 0));
+	}
+	std::thread(WaitForGame).detach();
+}
+
+} // namespace
