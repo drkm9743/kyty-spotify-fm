@@ -1,0 +1,69 @@
+# kyty-spotify-fm
+
+[English](README.md)
+
+Spotify en la radio de GTA VI (KytyPS5-Native, BC-250 con Linux). Sustituye a WKTT: suena lo que tengas en tu Spotify (Spicetify también debería ser compatible), con la portada en la rueda y el nombre de la canción debajo. Si sales del coche o cambias de emisora, se pausa.
+
+También hay una versión alternativa para usuarios Premium que no necesita la app de Spotify en segundo plano.
+
+![preview](preview.jpg)
+
+De momento solo funciona con **PPSA38500 01.002.001**. Con otra versión no hace nada.
+
+## Instalar
+
+Hace falta KytyPS5-Native, `playerctl`, `curl`, `pactl`/`parec` y `g++`.
+
+```
+make
+cp settings.example settings.local
+./launch-gta.sh
+```
+
+En `settings.local` va la ruta del juego (`GAME`), tu nombre de usuario (`PLAYER`) y de dónde sale la música (`SOURCE`).
+
+## De dónde sale la música
+
+### `APP EXTERNA`
+
+La de siempre: la app de Spotify para Linux abierta en el mismo PC. Es la opción por defecto (`SOURCE=app` en `settings.local`) y no hay que configurar nada. Si está cerrada, el lanzador la abre.
+
+Con [Spicetify](https://spicetify.app) también debería funcionar (sin probar)
+
+### `ALTAVOZ (PREMIUM)`
+
+El juego aparece en Spotify como un altavoz llamado "GTA VI" y lo manejas desde el móvil, otro PC o donde tengas Spotify. No hace falta la app en este PC. Usa [Soloist](https://developer.spotify.com/documentation/soloist), el programa oficial de Spotify para esto.
+
+Se configura una vez, con el juego cerrado:
+
+```
+./speaker.sh setup
+```
+
+1. Descarga Soloist de la web de Spotify.
+2. Te pide una clave. Se crea en el [panel de desarrolladores](https://developer.spotify.com/dashboard), en "Spotify Soloist API Key". Para crearla hace falta Premium; para escuchar vale también una cuenta gratis.
+3. Abre Spotify en otro dispositivo de la misma red y elige "GTA VI" en la lista de dispositivos.
+
+Luego pon `SOURCE=speaker` en `settings.local`. El altavoz solo está encendido mientras juegas.
+
+Si usas `ufw`, el script abre el puerto para tu red mientras emparejas y lo cierra al terminar. Para usarlo con otra cuenta, `./speaker.sh pair`. Para cambiarle el nombre, `SPEAKER_NAME="Otro nombre"` en `settings.local`.
+
+La clave es personal, no la compartas. Se guarda en `~/.local/share/kyty-spotify-fm`. Cada versión de Soloist caduca a los 90 días; el script la renueva solo.
+
+## Otras cosas
+
+Para jugar sin el mod: `KYTY_RADIO_MOD=0 ./launch-gta.sh`
+
+Si algo falla, los logs están en `$XDG_RUNTIME_DIR`: `kyty-radio.log` y, con el altavoz, `kyty-speaker.log`.
+
+## Gracias a
+
+[MastaG](https://github.com/MastaG/KytyPS5-Native) por KytyPS5-Native, radio305-ps5 por documentar la radio del juego, y [stb_image](https://github.com/nothings/stb).
+
+## Aviso legal
+
+Proyecto no oficial hecho por aficionados, para uso personal y educativo. No está afiliado a Rockstar Games, Take-Two Interactive, Sony Interactive Entertainment ni Spotify, ni cuenta con su respaldo o patrocinio. Las marcas, los logotipos y el juego que aparece en la captura son de sus dueños.
+
+Este repositorio no incluye archivos del juego, firmware, claves ni música, ni ayuda a conseguirlos. Necesitas tu propia copia del juego, obtenida legalmente, y tu propia cuenta de Spotify. El mod solo modifica el juego en memoria mientras está abierto.
+
+Se ofrece tal cual, sin garantías. Úsalo bajo tu responsabilidad: cumplir las leyes de tu país y las condiciones de los servicios que uses es cosa tuya.
