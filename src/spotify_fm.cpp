@@ -10,6 +10,7 @@
 
 #define KYTY_SYSV_ABI __attribute__((sysv_abi))
 
+#include <sched.h>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -309,8 +310,7 @@ uint64_t KYTY_SYSV_ABI GenerateFrameHook(uint64_t self, uint64_t a1, uint64_t a2
 }
 
 // Readable mappings of this process, from /proc/self/maps (refreshed when an address is not found,
-// at most once a second). Guest memory shared with the GPU (/dev/dri) cannot be read with
-// process_vm_readv, but it is mapped here, so it is read directly once the map says it is readable.
+// at most once a second). A hint only: what it lists may be gone already, see GuestCopy.
 struct Region {
 	uint64_t start, end;
 };
@@ -353,6 +353,61 @@ bool Readable(uint64_t addr, size_t size) {
 	return false;
 }
 
+// Copies guest memory through a pipe: an unmapped address gives EFAULT instead of a crash, and unlike
+// process_vm_readv it works on memory shared with the GPU (the kernel faults it in, it does not pin it).
+struct SafeCopy {
+	int fd[2] = {-1, -1};
+	SafeCopy() {
+		if (pipe2(fd, O_CLOEXEC | O_NONBLOCK) == 0) {
+			fcntl(fd[1], F_SETPIPE_SZ, 1 << 20);
+		}
+	}
+	~SafeCopy() {
+		for (int f: fd) {
+			if (f >= 0) {
+				close(f);
+			}
+		}
+	}
+	// Up to 1 MiB, from one address to another; false if any of it is not mapped.
+	bool Copy(void* to, const void* from, size_t n) {
+		if (fd[0] < 0) {
+			return false;
+		}
+		const ssize_t w = write(fd[1], from, n);
+		if (w <= 0) {
+			return false;
+		}
+		size_t got = 0;
+		while (got < static_cast<size_t>(w)) {
+			const ssize_t r = read(fd[0], static_cast<char*>(to) + got, static_cast<size_t>(w) - got);
+			if (r <= 0) {
+				break;
+			}
+			got += static_cast<size_t>(r);
+		}
+		for (size_t left = static_cast<size_t>(w) - got; left > 0;) { // nothing may stay behind in the pipe
+			char          rest[4096];
+			const ssize_t r = read(fd[0], rest, std::min(left, sizeof(rest)));
+			if (r <= 0) {
+				break;
+			}
+			left -= static_cast<size_t>(r);
+		}
+		return got == n;
+	}
+	bool Read(uint64_t addr, void* out, size_t n) { return Copy(out, reinterpret_cast<const void*>(addr), n); }
+};
+
+// The game can free memory at any moment (it does while loading), so nothing is read or written on the word of
+// an earlier look at the map.
+bool GuestCopy(void* to, const void* from, size_t n) {
+	static SafeCopy   copy;
+	static std::mutex lock;
+	std::scoped_lock  guard(lock);
+	return copy.Copy(to, from, n);
+}
+
 int g_peek_fail = 0;
 
 // Reads guest memory without faulting: an invalid address returns false.
@@ -368,8 +423,7 @@ bool Peek(uint64_t addr, T* out) {
 	if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(sizeof(T))) {
 		return true;
 	}
-	if (Readable(addr, sizeof(T))) {
-		std::memcpy(out, reinterpret_cast<const void*>(addr), sizeof(T));
+	if (GuestCopy(out, reinterpret_cast<const void*>(addr), sizeof(T))) {
 		return true;
 	}
 	g_peek_fail++;
@@ -547,45 +601,17 @@ bool WheelOpen(uint64_t mgr, FILE* log) {
 	return false;
 }
 
-// One-off, read-only: finds text objects {text vtable, char*} in the guest heap (private memory, not the
-// GPU's) and logs those whose string mentions the given words, and hash-table slots {u32 hash, u32, u64 object}
-// for the station's name hash.
-// Copies guest memory through a pipe: an unmapped address gives EFAULT instead of a crash, and unlike
-// process_vm_readv it works on memory shared with the GPU (copy_from_user faults it in, it does not pin it).
-struct SafeReader {
-	int fd[2] = {-1, -1};
-	SafeReader() {
-		if (pipe2(fd, O_CLOEXEC | O_NONBLOCK) == 0) {
-			fcntl(fd[1], F_SETPIPE_SZ, 1 << 20);
-		}
+// The thread inherits Kyty's own three CPUs, which are full in the city: run on any CPU, only when it is idle.
+void RunInBackground() {
+	cpu_set_t all;
+	CPU_ZERO(&all);
+	for (long i = 0, n = sysconf(_SC_NPROCESSORS_CONF); i < n && i < CPU_SETSIZE; i++) {
+		CPU_SET(i, &all);
 	}
-	~SafeReader() {
-		for (int f: fd) {
-			if (f >= 0) {
-				close(f);
-			}
-		}
-	}
-	// Up to 1 MiB; false if any of it is not readable.
-	bool Read(uint64_t addr, void* out, size_t n) {
-		if (fd[0] < 0) {
-			return false;
-		}
-		const ssize_t w = write(fd[1], reinterpret_cast<const void*>(addr), n);
-		if (w <= 0) {
-			return false;
-		}
-		size_t got = 0;
-		while (got < static_cast<size_t>(w)) {
-			const ssize_t r = read(fd[0], static_cast<char*>(out) + got, static_cast<size_t>(w) - got);
-			if (r <= 0) {
-				break;
-			}
-			got += static_cast<size_t>(r);
-		}
-		return got == n;
-	}
-};
+	sched_setaffinity(0, sizeof(all), &all);
+	const sched_param p {};
+	pthread_setschedparam(pthread_self(), SCHED_IDLE, &p);
+}
 
 // One-off, read-only: finds text objects {text vtable, char*} in guest memory and logs those whose string
 // mentions the given words, and hash-table slots {u32 hash, u32, u64 object} for the station's name hash.
@@ -610,7 +636,7 @@ void ScanTexts(FILE* log, uint32_t name_hash) {
 		}
 	}
 	std::fclose(m);
-	SafeReader             rd;
+	SafeCopy               rd;
 	std::vector<uint64_t>  buf((1u << 20) / 8);
 	const auto             t0      = std::chrono::steady_clock::now();
 	uint64_t               scanned = 0, skipped = 0;
@@ -1564,16 +1590,23 @@ void UpdateIcon(uint64_t mgr, uint32_t hash, bool tuned, FILE* log) {
 		dumped = true;
 		const std::string f = std::string(rt != nullptr && *rt != '\0' ? rt : "/tmp") + "/kyty-icon-original.bin";
 		if (FILE* o = std::fopen(f.c_str(), "wb"); o != nullptr) {
-			std::fwrite(reinterpret_cast<const void*>(px), 1, g_icon_bytes.load(), o);
+			std::vector<uint8_t> was(g_icon_bytes.load());
+			if (GuestCopy(was.data(), reinterpret_cast<const void*>(px), was.size())) {
+				std::fwrite(was.data(), 1, was.size(), o);
+			}
 			std::fclose(o);
 		}
 	}
 	// Rewritten when the picture or the texture changed, or when the game reloaded it (first block differs).
 	const std::vector<uint8_t>& use = g_icon_bytes.load() == 0x8000 ? pic->bc1 : pic->bc7;
-	if (px == last_px && std::memcmp(reinterpret_cast<const void*>(px), use.data(), 16) == 0) {
+	uint8_t first[16];
+	if (!GuestCopy(first, reinterpret_cast<const void*>(px), sizeof(first)) ||
+	    (px == last_px && std::memcmp(first, use.data(), sizeof(first)) == 0)) {
 		return;
 	}
-	std::memcpy(reinterpret_cast<void*>(px), use.data(), use.size());
+	if (!GuestCopy(reinterpret_cast<void*>(px), use.data(), use.size())) {
+		return;
+	}
 	if (px != last_px) {
 		std::fprintf(log, "[Icon] written to 0x%llx (%s)\n", static_cast<unsigned long long>(px), g_icon_bytes.load() == 0x8000 ? "BC1" : "BC7");
 		std::fflush(log);
@@ -1837,7 +1870,7 @@ void ServeRefs(FILE* log) {
 			}
 			std::fclose(m);
 		}
-		SafeReader            rd;
+		SafeCopy              rd;
 		std::vector<uint64_t> buf((1u << 20) / 8);
 		FILE*                 o = std::fopen((dir + "/kyty-radio-refs.out.tmp").c_str(), "w");
 		int                   n = 0;
@@ -1925,7 +1958,7 @@ void ServeFind(FILE* log) {
 			}
 			std::fclose(m);
 		}
-		SafeReader        rd;
+		SafeCopy          rd;
 		const size_t      chunk = 1u << 20;
 		std::vector<char> buf(chunk + 256);
 		FILE*             o   = std::fopen((dir + "/kyty-radio-find.out.tmp").c_str(), "w");
@@ -2007,11 +2040,10 @@ void ServePoke(FILE* log) {
 			bytes = v;
 			bytes += '\0';
 		}
-		if (a < 0x100000000ull || bytes.size() > 200 || !Readable(a, 64)) {
+		if (a < 0x100000000ull || bytes.empty() || bytes.size() > 200 || !GuestCopy(reinterpret_cast<void*>(a), bytes.data(), bytes.size())) {
 			std::fprintf(log, "[Poke] refused 0x%llx\n", a);
 			continue;
 		}
-		std::memcpy(reinterpret_cast<void*>(a), bytes.data(), bytes.size());
 		std::fprintf(log, "[Poke] %zu bytes at 0x%llx\n", bytes.size(), a);
 	}
 	std::fclose(f);
@@ -2069,7 +2101,7 @@ void LocateUiCopies(FILE* log, std::string want) {
 			std::fclose(m);
 		}
 		const std::string   pat = want + std::string(1, '\0');
-		SafeReader          rd;
+		SafeCopy            rd;
 		const size_t        chunk = 1u << 20;
 		std::vector<char>   buf(chunk);
 		std::vector<UiCopy> found;
@@ -2151,8 +2183,9 @@ void UpdateUiCopy(FILE* log, const std::string& full, const std::string& line, b
 	g_ui_want = up;
 	for (auto it = g_ui.begin(); it != g_ui.end();) {
 		// Still exactly what we left there?
-		if (!Readable(it->addr, it->cap) ||
-		    std::memcmp(reinterpret_cast<const void*>(it->addr), it->text.c_str(), it->text.size() + 1) != 0) {
+		std::vector<char> cur(it->text.size() + 1);
+		if (!GuestCopy(cur.data(), reinterpret_cast<const void*>(it->addr), cur.size()) ||
+		    std::memcmp(cur.data(), it->text.c_str(), cur.size()) != 0) {
 			std::fprintf(log, "[UiLine] copy at 0x%llx changed; dropped\n", static_cast<unsigned long long>(it->addr));
 			it = g_ui.erase(it);
 			continue;
@@ -2160,7 +2193,10 @@ void UpdateUiCopy(FILE* log, const std::string& full, const std::string& line, b
 		const std::string w = FitLine(up, it->cap);
 		std::vector<char> bytes(std::max(it->text.size(), w.size()) + 1, '\0');
 		std::memcpy(bytes.data(), w.data(), w.size());
-		std::memcpy(reinterpret_cast<void*>(it->addr), bytes.data(), bytes.size());
+		if (!GuestCopy(reinterpret_cast<void*>(it->addr), bytes.data(), bytes.size())) {
+			it = g_ui.erase(it);
+			continue;
+		}
 		it->text = w;
 		std::fprintf(log, "[UiLine] rewrote 0x%llx: \"%.60s\"\n", static_cast<unsigned long long>(it->addr), w.c_str());
 		++it;
@@ -2547,7 +2583,10 @@ void Watch() {
 					scan_wait            = -1;
 					last_scan            = std::chrono::steady_clock::now();
 					const uint32_t h     = g_target_hash.load();
-					std::thread([log, h]() { ScanTexts(log, h); }).detach();
+					std::thread([log, h]() {
+						RunInBackground();
+						ScanTexts(log, h);
+					}).detach();
 				}
 				static const bool dump_on = [] {
 					const char* v = std::getenv("KYTY_RADIO_DUMP");
