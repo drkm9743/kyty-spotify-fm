@@ -6,9 +6,9 @@ Spotify on the GTA VI radio (KytyPS5-Native, BC-250 on Linux). It takes over WKT
 
 An alternative version for Premium users that doesn't require the Spotify app in the background is also provided.
 
-![Radio wheel](preview-radio.jpg)
+![Radio at home](preview-radio-home.jpg)
 
-![Radio wheel with another song](preview-radio-2.jpg)
+![Car radio](preview-radio-car.jpg)
 
 Works with **PPSA01547 01.003.001** and **PPSA38500 01.002.001**. On any other version it does nothing.
 

@@ -6,9 +6,9 @@ Spotify en la radio de GTA VI (KytyPS5-Native, BC-250 con Linux). Sustituye a WK
 
 También hay una versión alternativa para usuarios Premium que no necesita la app de Spotify en segundo plano.
 
-![Rueda de la radio](preview-radio.jpg)
+![Radio de casa](preview-radio-home.jpg)
 
-![Rueda de la radio con otra canción](preview-radio-2.jpg)
+![Radio del coche](preview-radio-car.jpg)
 
 Funciona con **PPSA01547 01.003.001** y **PPSA38500 01.002.001**. Con otra versión no hace nada.
 
