@@ -6,7 +6,9 @@ Spotify on the GTA VI radio (KytyPS5-Native, BC-250 on Linux). It takes over WKT
 
 An alternative version for Premium users that doesn't require the Spotify app in the background is also provided.
 
-![preview](preview.jpg)
+![Radio wheel](preview-radio.jpg)
+
+![Radio wheel with another song](preview-radio-2.jpg)
 
 Works with **PPSA01547 01.003.001** and **PPSA38500 01.002.001**. On any other version it does nothing.
 
@@ -54,6 +56,10 @@ The key is personal, don't share it. It's stored in `~/.local/share/kyty-spotify
 
 The in-game phone has a "Spotify Connect" app with the cover, playback buttons, shuffle, repeat and volume. Only on PPSA01547 for now.
 
+![Icon on the phone](preview-phone.jpg)
+
+![The app](preview-phone-2.jpg)
+
 Left and right to move, X to press, up and down for the volume, circle to close. With the speaker, triangle shows the queue.
 
 It uses the Noto font. If you have the Spotify app installed, `python3 letters.py` (needs `python-fonttools`) makes it use Spotify's.
@@ -72,7 +78,7 @@ If something breaks, the logs are in `$XDG_RUNTIME_DIR`: `kyty-radio.log`, `kyty
 
 ## Disclaimer
 
-Unofficial fan project, made for personal and educational use. Not affiliated with, endorsed by or sponsored by Rockstar Games, Take-Two Interactive, Sony Interactive Entertainment or Spotify. All trademarks, logos and the game shown in the screenshot belong to their owners.
+Unofficial fan project, made for personal and educational use. Not affiliated with, endorsed by or sponsored by Rockstar Games, Take-Two Interactive, Sony Interactive Entertainment or Spotify. All trademarks, logos and the game shown in the screenshots belong to their owners.
 
 This repo has no game files, firmware, keys or music, and doesn't help you get them. You need your own legally obtained copy of the game and your own Spotify account. The mod only changes the game in memory while it runs.
 
