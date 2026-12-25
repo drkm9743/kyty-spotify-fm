@@ -60,7 +60,7 @@ El móvil del juego tiene una app "Spotify Connect" con la portada, los botones 
 
 ![La app](preview-phone-2.jpg)
 
-Izquierda y derecha para moverte, X para pulsar, arriba y abajo para el volumen, círculo para cerrar. Con el altavoz, triángulo enseña la cola.
+Izquierda y derecha para moverte, X para pulsar, arriba y abajo para el volumen, círculo para cerrar. Mantén X en siguiente o anterior para avanzar o retroceder la canción. Con el altavoz, triángulo enseña la cola.
 
 Usa la letra Noto. Si tienes instalada la app de Spotify, con `python3 letters.py` (necesita `python-fonttools`) usa la de Spotify.
 

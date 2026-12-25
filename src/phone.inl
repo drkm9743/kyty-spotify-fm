@@ -377,6 +377,10 @@ struct Ui {
 	int         selected = PLAY;
 	bool        queue    = false;
 	int64_t     volume_until = 0; // the volume shows for a moment after a change
+	int         held = -1;        // PREV or NEXT with the button down: let go soon it changes the song, later it moves through it
+	int64_t     held_at = 0, held_from = 0; // since when, and where the song was
+	int64_t     moved_to = -1, moved_at = 0; // the place asked for, shown until Spotify tells it
+	std::string song;             // both are about this one
 	Cover       cover;
 	Canvas      still; // the background and the cover, which change only with the song
 	std::string still_for;
@@ -698,7 +702,12 @@ std::atomic<int>      g_painted_gen {0};   // the last one that has a whole pict
 std::atomic<int64_t>  g_shown_at {0};      // when the player began to see it, 0 = not yet
 constexpr int64_t     SPLASH_MS = 1000;    // the game's own apps pretend to load too
 std::mutex            g_input_lock;
-std::vector<uint32_t> g_input;
+struct Input {
+	uint32_t button;
+	int64_t  at;
+	bool     down; // or let go (only CROSS tells it)
+};
+std::vector<Input>    g_input;
 std::condition_variable g_input_wake;
 std::atomic<bool>     g_send_all {false};  // the game may have wiped the screen after making it
 
@@ -768,8 +777,61 @@ Snapshot Look() {
 	return s;
 }
 
-void Press(uint32_t button, Ui& ui, const Snapshot& s) {
+// PREV and NEXT held: through the song at 15 times its speed, twice that after two seconds.
+constexpr int64_t HOLD_MS = 400;
+
+int64_t HeldPlace(const Ui& ui, const Snapshot& s, int64_t now) {
+	const int64_t t    = std::max<int64_t>(now - ui.held_at - HOLD_MS, 0);
+	const int64_t gone = t * 15 + std::max<int64_t>(t - 2000, 0) * 15;
+	return std::clamp<int64_t>(ui.held_from + (ui.held == NEXT ? gone : -gone), 0, std::max<int64_t>(s.player.duration_ms - 1500, 0));
+}
+
+void LetGo(int64_t at, Ui& ui, const Snapshot& s) {
 	const bool spk = Speaker() != nullptr;
+	if (ui.held < 0) {
+		return;
+	}
+	if (at - ui.held_at < HOLD_MS || s.player.duration_ms <= 0) {
+		Ask({ui.held == NEXT ? "next" : spk ? "prev" : "previous"});
+		ui.moved_to = -1; // back may start the same song again
+	} else {
+		ui.moved_to = HeldPlace(ui, s, at);
+		ui.moved_at = NowMs();
+		char b[32];
+		if (spk) {
+			std::snprintf(b, sizeof(b), "%lld", static_cast<long long>(ui.moved_to));
+			Ask({"seek", b});
+		} else { // seconds, with a point in any language
+			std::snprintf(b, sizeof(b), "%lld.%03lld", static_cast<long long>(ui.moved_to / 1000), static_cast<long long>(ui.moved_to % 1000));
+			Ask({"position", b});
+		}
+	}
+	ui.held = -1;
+}
+
+// What is playing, with the place in the song the player is moving to.
+Snapshot LookFor(Ui& ui) {
+	Snapshot s = Look();
+	if (const std::string song = s.track.id + '\n' + s.track.title; song != ui.song) { // another one
+		ui.song = song;
+		ui.held = -1, ui.moved_to = -1;
+	}
+	const int64_t now = NowMs();
+	if (ui.held >= 0 && now - ui.held_at >= HOLD_MS && s.player.duration_ms > 0) {
+		s.player.position_ms = HeldPlace(ui, s, now);
+		s.player.at_ms       = now;
+	} else if (ui.moved_to >= 0 && now - ui.moved_at < 1500) {
+		s.player.position_ms = ui.moved_to;
+		s.player.at_ms       = ui.moved_at;
+	}
+	return s;
+}
+
+void Press(uint32_t button, int64_t at, Ui& ui, const Snapshot& s) {
+	const bool spk = Speaker() != nullptr;
+	if (ui.held >= 0 && button != UP && button != DOWN) {
+		return;
+	}
 	if (button == TRIANGLE && spk) { // the Spotify app for Linux does not tell its queue
 		ui.queue = !ui.queue;
 		if (ui.queue) {
@@ -798,8 +860,12 @@ void Press(uint32_t button, Ui& ui, const Snapshot& s) {
 		Ask({"volume", b});
 	} else if (button == CROSS) {
 		switch (ui.selected) {
-			case PREV: Ask({spk ? "prev" : "previous"}); break;
-			case NEXT: Ask({"next"}); break;
+			case PREV:
+			case NEXT: // see LetGo
+				ui.held      = ui.selected;
+				ui.held_at   = at;
+				ui.held_from = s.position();
+				break;
 			case PLAY:
 				if (spk && !s.active) {
 					Ask({"activate"});
@@ -852,13 +918,13 @@ void PaintThread() {
 	std::string                       drawn;
 	int                               gen = 0;
 	for (;;) {
-		std::vector<uint32_t> in;
+		std::vector<Input> in;
 		{
 			std::unique_lock lk(g_input_lock);
 			const auto       ready = [&] { return !g_input.empty() || g_screen_gen.load() != gen || g_send_all.load(); };
 			if (gen != 0 && g_painted_gen.load() == gen) {
 				const int64_t left = g_shown_at.load() + SPLASH_MS - NowMs();
-				g_input_wake.wait_for(lk, std::chrono::milliseconds(left > 0 ? std::min<int64_t>(left, 150) : 150), ready);
+				g_input_wake.wait_for(lk, std::chrono::milliseconds(left > 0 ? std::min<int64_t>(left, 150) : ui.held >= 0 ? 50 : 150), ready);
 			} else {
 				g_input_wake.wait(lk, ready);
 			}
@@ -880,6 +946,7 @@ void PaintThread() {
 			drawn.clear();
 			ui.queue    = false;
 			ui.selected = PLAY;
+			ui.held     = -1;
 		}
 		if (g_send_all.exchange(false)) {
 			for (auto& b: sent) {
@@ -898,10 +965,14 @@ void PaintThread() {
 		if (splash) {
 			in.clear();
 		}
-		Snapshot s = Look();
-		for (const uint32_t b: in) {
-			Press(b, ui, s);
-			s = Look();
+		Snapshot s = LookFor(ui);
+		for (const Input& i: in) {
+			if (i.down) {
+				Press(i.button, i.at, ui, s);
+			} else {
+				LetGo(i.at, ui, s);
+			}
+			s = LookFor(ui);
 		}
 		static std::string queue_for;
 		if (ui.queue && queue_for != s.track.id) {
@@ -1219,7 +1290,7 @@ uint32_t Buttons(uint32_t b) {
 	static uint32_t last = 0, held = 0; // held: pressed for us, hidden until released
 	static uint32_t repeat = 0;
 	static int64_t  repeat_at = 0;
-	const uint32_t  pressed = b & ~last;
+	const uint32_t  pressed = b & ~last, let_go = last & ~b & CROSS;
 	const int64_t   now     = NowMs();
 	last                    = b;
 	held &= b;
@@ -1245,12 +1316,15 @@ uint32_t Buttons(uint32_t b) {
 	held |= b & OURS;
 	if ((pressed & CIRCLE) != 0) {
 		Leave("with the button", now);
-	} else if (send != 0) {
+	} else if ((send | let_go) != 0) {
 		{
 			std::lock_guard lk(g_input_lock);
+			if (let_go != 0) {
+				g_input.push_back({CROSS, now, false});
+			}
 			for (uint32_t k = 1; k != 0 && k <= TOUCH; k <<= 1) {
 				if ((send & k) != 0 && g_input.size() < 16) {
-					g_input.push_back(k);
+					g_input.push_back({k, now, true});
 				}
 			}
 		}

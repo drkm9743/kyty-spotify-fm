@@ -60,7 +60,7 @@ The in-game phone has a "Spotify Connect" app with the cover, playback buttons, 
 
 ![The app](preview-phone-2.jpg)
 
-Left and right to move, X to press, up and down for the volume, circle to close. With the speaker, triangle shows the queue.
+Left and right to move, X to press, up and down for the volume, circle to close. Hold X on next or previous to move through the song. With the speaker, triangle shows the queue.
 
 It uses the Noto font. If you have the Spotify app installed, `python3 letters.py` (needs `python-fonttools`) makes it use Spotify's.
 
