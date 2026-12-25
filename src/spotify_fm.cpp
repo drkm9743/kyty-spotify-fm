@@ -1,4 +1,4 @@
-// Spotify FM for GTA VI (PPSA38500 01.002.001) on KytyPS5-Native, as a library: LD_PRELOAD=spotify-fm.so on a stock
+// Spotify FM for GTA VI (PPSA38500 01.002.001, PPSA01547 01.003.001) on KytyPS5-Native, as a library: LD_PRELOAD=spotify-fm.so on a stock
 // kyty_emulator. Game addresses from the public notes of radio305-ps5 (docs/gta6-radio-re.md).
 //   KYTY_RADIO_MOD=0       : off      KYTY_RADIO_MOD=watch : only logs the tuned station
 //   KYTY_RADIO_LOGO=<image>: the station's icon when there is no song
@@ -8,11 +8,17 @@
 
 #include "stb_image.h"
 
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#include "stb_truetype.h"
+
 #define KYTY_SYSV_ABI __attribute__((sysv_abi))
 
 #include <sched.h>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +32,7 @@
 #include <sys/stat.h>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -35,6 +42,7 @@
 #include <poll.h>
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -57,8 +65,9 @@ char** ChildEnv() {
 	return env->data();
 }
 
-// GTA VI 01.002.001, module-relative (radio305-ps5 docs/gta6-radio-re.md).
-constexpr uint64_t RVA_RADIO_MGR   = 0xDCEC6C0; // global pointer to the radio manager
+// Module-relative addresses (radio305-ps5 docs/gta6-radio-re.md). The values written here are PPSA38500 01.002.001's;
+// UseVersion0103() puts PPSA01547 01.003.001's in their place. Structures and hooked code are the same in both.
+uint64_t RVA_RADIO_MGR   = 0xDCEC6C0; // global pointer to the radio manager
 constexpr uint64_t MGR_TUNED       = 0xF68;     // station object pointer
 constexpr uint64_t MGR_RADIO_ON    = 0x1008;    // "radio on" flag (per notes)
 constexpr uint64_t ST_SOUND_ID     = 0x8;       // u16
@@ -69,16 +78,16 @@ constexpr uint64_t MGR_STATIONS    = 0x40;      // station pointer array
 constexpr uint64_t MGR_STATION_CNT = 0x840;     // u32 (141)
 constexpr uint64_t MGR_WHEEL_CNT   = 0x964;     // u32 (stations on the wheel)
 constexpr uint64_t MGR_CALLBACKS   = 0xD78;     // the wheel's script registers a callback here while open
-constexpr uint64_t RVA_CALLBACK_VT = 0xA2EE5A8; // that callback's vtable; kind 1 = radio wheel
-constexpr uint64_t RVA_TEXT_VT     = 0xA3B7D20; // text object {vtable, const char*}
+uint64_t RVA_CALLBACK_VT = 0xA2EE5A8; // that callback's vtable; kind 1 = radio wheel
+uint64_t RVA_TEXT_VT     = 0xA3B7D20; // text object {vtable, const char*}
 
 uint64_t g_base = 0;
 uint64_t g_size = 0;
 
 // Wave player (one per playing station stream) and the mixer's buffer pool.
-constexpr uint64_t RVA_WAVE_VTABLE   = 0xA395598; // wave player vtable (RELRO); slot 0 = GenerateFrame
-constexpr uint64_t RVA_GENERATEFRAME = 0x6049F0;
-constexpr uint64_t RVA_MIXER         = 0xDD42B98; // global pointer to the mixer
+uint64_t RVA_WAVE_VTABLE   = 0xA395598; // wave player vtable (RELRO); slot 0 = GenerateFrame
+uint64_t RVA_GENERATEFRAME = 0x6049F0;
+uint64_t RVA_MIXER         = 0xDD42B98; // global pointer to the mixer
 constexpr uint64_t MIXER_POOL        = 0x28;      // float buffers, 0x400 bytes (256 floats) each
 constexpr uint64_t WP_BUF_IDS        = 0x8;       // u16[channels], 0xFFFF = none
 constexpr uint64_t WP_SOUND_ID       = 0x34;      // u16, the station's sound id
@@ -87,6 +96,7 @@ constexpr uint64_t WP_CHANNELS       = 0x78;      // u16
 std::atomic<bool> g_started {false};
 bool              g_mode_spotify = false;
 std::atomic<bool> g_st_active {false}, g_st_open {false}, g_st_on {false};
+std::atomic<bool> g_heard {false}; // the station is really playing: its wave player makes blocks
 std::atomic<int>  g_st_tuned {-1}, g_st_target {-1}, g_st_count {0};
 std::atomic<int64_t> g_open_at_ms {0};
 std::atomic<uint64_t> g_name_obj {0}; // the replaced station's name text object (found by the scan)
@@ -889,8 +899,7 @@ std::string GameUpper(const std::string& in) {
 	return out;
 }
 
-// The song goes in the two small lines under the name, as on the other stations (see SongTitleHook). Two sets of
-// texts, used in turn: a new song has new ids, so the game sees the change and draws it at once.
+// The song goes in the two small lines under the name, as on the other stations (see SongTitleHook).
 // Off (KYTY_RADIO_LINE=0, or the hooks could not be placed): all in the name, as in 1.0.
 struct GameText { // as the game's own {vtable, string}
 	uint64_t                 vtable = 0;
@@ -900,8 +909,10 @@ struct SongTexts {
 	GameText title, artist;
 	char     title_buf[512], artist_buf[512];
 };
-SongTexts         g_song[2];
-std::atomic<int>  g_song_set {-1}; // the one to show, -1 = no song
+SongTexts             g_song[4];    // the last songs, in turn: the game may still be reading the one before
+std::atomic<uint32_t> g_song_no {0}; // the song to show is g_song[this % 4], 0 = none
+constexpr uint32_t APP_NAME_HASH = 0x5C0771F1; // the phone app's name, a text of ours (see phone.inl)
+GameText          g_app_name;
 std::atomic<bool> g_line_mode {false};
 
 bool PointText(uint64_t obj, const char* str) {
@@ -920,8 +931,17 @@ struct Track {
 	std::string title, artist, id, cover;
 	bool        playing = false;
 };
+// The rest of what the phone app shows (see phone.inl).
+struct Player {
+	int64_t     position_ms = 0, duration_ms = 0, at_ms = 0; // the position, and when it was that (NowMs)
+	int         volume  = 100;
+	bool        shuffle = false;
+	std::string repeat  = "off"; // or context, track
+	std::string context;         // the playlist or album it plays from
+};
 std::mutex g_track_lock;
 Track      g_track;
+Player     g_player;
 
 bool ReadTrack(Track* t) {
 	if (Speaker() != nullptr) {
@@ -958,10 +978,12 @@ void UpdateTexts(FILE* log) {
 	static auto        next = std::chrono::steady_clock::time_point {};
 	const uint64_t     obj  = g_name_obj.load();
 	static bool        was_on = false;
-	if (std::chrono::steady_clock::now() < next && g_st_on.load() == was_on) {
+	// The player's radio is on, or ours plays on another one: a car they are a passenger in, a radio in the street...
+	const bool on = g_st_on.load() || (g_line_mode.load() && g_heard.load());
+	if (std::chrono::steady_clock::now() < next && on == was_on) {
 		return;
 	}
-	was_on = g_st_on.load();
+	was_on = on;
 	next   = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
 	Track       now;
 	std::string title, artist;
@@ -1047,17 +1069,16 @@ void UpdateTexts(FILE* log) {
 	if (small && bare != last_song) {
 		last_song = bare;
 		if (title.empty()) {
-			g_song_set = -1;
+			g_song_no = 0;
 		} else {
-			static int set = 0;
-			set ^= 1;
-			SongTexts& t = g_song[set];
+			static uint32_t no = 0;
+			SongTexts&      t  = g_song[++no % std::size(g_song)];
 			std::snprintf(t.title_buf, sizeof(t.title_buf), "%s", WheelField(title, 120).c_str());
 			std::snprintf(t.artist_buf, sizeof(t.artist_buf), "%s", GameUpper(by).c_str()); // the game writes them so
 			t.title.vtable = t.artist.vtable = g_base + RVA_TEXT_VT;
 			t.title.str                      = t.title_buf;
 			t.artist.str                     = t.artist_buf;
-			g_song_set                       = set;
+			g_song_no                        = no;
 		}
 		std::fprintf(log, "[Radio] song lines: \"%s\"\n", bare.c_str());
 		std::fflush(log);
@@ -1098,11 +1119,11 @@ void UpdateTexts(FILE* log) {
 // Chain (radio305 notes, 01.002.001): radio_mgr.ui (+0x8, count u16 at +0x10) = {u32 hash, u32 text, u64 icon key,
 // u64}; icon index buckets/counts/pages; row+6 = slot index; slot = {u64 texture, .., u16 use at +0xC};
 // texture = {vtable, u32 tile size 0x1000, u16 tiles 16, .., +0x18 pixels, +0x54 u32 bytes 0x10000}.
-constexpr uint64_t RVA_ICON_BUCKETS = 0xE379C10;
-constexpr uint64_t RVA_ICON_COUNTS  = 0xE377C00;
-constexpr uint64_t RVA_ICON_PAGES   = 0xE376C00;
-constexpr uint64_t RVA_ICON_SLOTS   = 0xE76F230;
-constexpr uint64_t RVA_ICON_TEX_VT  = 0xA398C50;
+uint64_t RVA_ICON_BUCKETS = 0xE379C10;
+uint64_t RVA_ICON_COUNTS  = 0xE377C00;
+uint64_t RVA_ICON_PAGES   = 0xE376C00;
+uint64_t RVA_ICON_SLOTS   = 0xE76F230;
+uint64_t RVA_ICON_TEX_VT  = 0xA398C50;
 constexpr size_t   ICON_BYTES       = 0x10000;
 
 void ListIconSlots(FILE* log) {
@@ -1622,11 +1643,11 @@ void UpdateIcon(uint64_t mgr, uint32_t hash, bool tuned, FILE* log) {
 // both events at once, or one after the other if that built nothing. Copies of the wheel's own event are queued (event
 // first, then count/head/tail), only with the wheel open on our station, the queue empty and still, the buttons still,
 // once per text change, 0.6 s apart; not served in 2 s = taken back; 2 failures = off.
-constexpr uint64_t RVA_EVENT_MGR    = 0xE7688E0;
+uint64_t RVA_EVENT_MGR    = 0xE7688E0;
 constexpr uint32_t WHEEL_LISTENER   = 0x2C790E9C;
 constexpr uint32_t EVENT_FOCUS      = 0x984750E7;
 constexpr uint32_t EVENT_RADIO_LIST = 0x25F3C684;
-constexpr uint64_t RVA_PAD0         = 0xE063630;
+uint64_t RVA_PAD0         = 0xE063630;
 
 uint64_t FindWheelQueue() {
 	uint64_t mgr = 0, buckets = 0;
@@ -2210,7 +2231,7 @@ void UpdateUiCopy(FILE* log, const std::string& full, const std::string& line, b
 // tuned and on returns our line's text object. Everything else is the game's answer.
 // Text by hash: 0x1F6B340 (u64 handle*, u32 hash, u32, u64) -> text object or 0; it checks the text map and then
 // every loaded text store (each through 0x8BE9B30), so 0 means the text exists nowhere.
-constexpr uint64_t RVA_TEXT_LOOKUP = 0x1F6B340;
+uint64_t RVA_TEXT_LOOKUP = 0x1F6B340;
 using LookupFn                     = uint64_t KYTY_SYSV_ABI (*)(uint64_t, uint32_t, uint32_t, uint64_t);
 uint64_t                         g_lookup_tramp = 0;
 std::atomic<uint64_t>            g_lookup_subst {0};
@@ -2224,7 +2245,8 @@ struct LookupRec {
 	uint64_t caller; // module-relative return address
 };
 std::atomic<int>      g_hook_mode {0}; // 0: never substitute (substituting made a game loop spin); 1, 2: tests
-constexpr uint64_t    WHEEL_LABEL_CALLER = 0x3E7AEC4; // the wheel's label code (module-relative return address)
+uint64_t              WHEEL_LABEL_CALLER = 0x3E7AEC4; // the wheel's label code (module-relative return address)
+uint64_t              HUD_LINE_CALLER    = 0x6D1096B; // the radio HUD's line (module-relative return address)
 constexpr uint32_t    SHOW_LINE_HASH     = 0x75224C64; // "3102A": WKTT's show line, the only segment with one
 std::atomic<uint32_t> g_wheel_missing {0};             // a text the wheel asked for that exists nowhere
 std::atomic<uint64_t> g_hook_only_caller {0}; // if set (module-relative), substitute only for this caller
@@ -2242,47 +2264,100 @@ bool IsWkttShowText(uint32_t hash) {
 	return std::find(std::begin(kWkttShowTexts), std::end(kWkttShowTexts), hash) != std::end(kWkttShowTexts);
 }
 
-// The game's script natives that give the text ids of the song ("<n>S") and artist ("<n>A") on the player's car radio:
-// n comes from the marker list of what the station plays, 0 = nothing to show (WKTT's ads). On our station they give
-// the ids of one of WKTT's two shows, whose texts are ours (TextLookupHook).
+// The game's script natives that give the text ids of the song ("<n>S") and artist ("<n>A") that a radio plays (the
+// player's, another car's, one in the street): n comes from the marker list of what its station plays, 0 = nothing to
+// show (WKTT's ads). For our station they give the ids of one of WKTT's two shows, whose texts are ours (TextLookupHook).
 // ctx = {u64* arguments, u64* result, ..}. (radio305 notes, "Native path and pair derivation")
-constexpr uint64_t RVA_SONG_TITLE  = 0x6AD3D60;
-constexpr uint64_t RVA_SONG_ARTIST = 0x6AD67A0;
+uint64_t RVA_SONG_TITLE  = 0x6AD3D60;
+uint64_t RVA_SONG_ARTIST = 0x6AD67A0;
 using NativeFn                     = void     KYTY_SYSV_ABI (*)(uint64_t* ctx);
 uint64_t              g_title_tramp = 0, g_artist_tramp = 0;
-std::atomic<uint32_t> g_song_given {0};
+std::atomic<uint32_t> g_song_given {0}, g_song_given_other {0}; // the second: for a radio that is not the player's
 
-void GiveSongId(uint64_t* ctx, bool artist) {
-	const uint64_t mgr = *reinterpret_cast<const volatile uint64_t*>(g_base + RVA_RADIO_MGR);
-	const uint64_t st  = mgr != 0 ? *reinterpret_cast<const volatile uint64_t*>(mgr + MGR_TUNED) : 0;
+// Which station the radio is on, the native finds out halfway: it calls a function with the station object. That call
+// comes through StationAsked, which keeps it for the native running on the same thread. (No thread_local: here the
+// thread is the game's.)
+constexpr uint64_t SONG_STATION_CALL = 0xD7; // from the start of either native
+using StationFn                      = uint64_t KYTY_SYSV_ABI (*)(uint64_t station);
+uint64_t g_station_fn = 0;
+struct Asked {
+	std::atomic<int> thread {0};
+	uint64_t         station = 0;
+};
+Asked g_asked[8];
+
+int ThisThread() { return static_cast<int>(syscall(SYS_gettid)); }
+
+uint64_t KYTY_SYSV_ABI StationAsked(uint64_t station) {
+	const int me = ThisThread();
+	for (Asked& a: g_asked) {
+		if (a.thread.load(std::memory_order_relaxed) == me) {
+			a.station = station;
+			break;
+		}
+	}
+	return reinterpret_cast<StationFn>(g_station_fn)(station);
+}
+
+// The game draws a song again only if its ids are new to it, and there are two pairs: a song takes the pair that was
+// not the last one given. (Taking turns by song, two songs nobody asked about left the old text on the screen.)
+int PairFor(uint32_t song) {
+	static std::atomic<uint64_t> last {0}; // the last song given and, in the lowest bit, its pair
+	uint64_t                     was = last.load(std::memory_order_relaxed);
+	while (was >> 1u != song) {
+		const uint64_t now = static_cast<uint64_t>(song) << 1u | ((was & 1u) ^ 1u);
+		if (last.compare_exchange_weak(was, now, std::memory_order_relaxed)) {
+			was = now;
+		}
+	}
+	return static_cast<int>(was & 1u);
+}
+
+void GiveSong(uint64_t* ctx, uint64_t native, bool artist) {
+	Asked* mine = nullptr;
+	for (Asked& a: g_asked) {
+		int none = 0;
+		if (a.thread.compare_exchange_strong(none, ThisThread(), std::memory_order_relaxed)) {
+			mine          = &a;
+			mine->station = 0;
+			break;
+		}
+	}
+	reinterpret_cast<NativeFn>(native)(ctx);
+	const uint64_t asked = mine != nullptr ? mine->station : 0;
+	if (mine != nullptr) {
+		mine->thread.store(0, std::memory_order_relaxed);
+	}
+	const uint64_t mgr   = *reinterpret_cast<const volatile uint64_t*>(g_base + RVA_RADIO_MGR);
+	const uint64_t tuned = mgr != 0 ? *reinterpret_cast<const volatile uint64_t*>(mgr + MGR_TUNED) : 0;
+	const uint64_t st    = asked != 0 ? asked : tuned;
 	if (!g_line_mode.load(std::memory_order_relaxed) || st == 0 || *reinterpret_cast<const volatile uint16_t*>(st + ST_SOUND_ID) != WKTT_SOUND_ID) {
 		return;
 	}
 	auto*          result = reinterpret_cast<uint64_t*>(ctx[1]);
 	const uint32_t given  = static_cast<uint32_t>(*result);
-	if (given != 0 && !IsWkttShowText(given)) { // another station's (the tuned one is changing)
+	if (asked == 0 && given != 0 && !IsWkttShowText(given)) { // another station's (the tuned one is changing)
 		return;
 	}
-	const int set = g_song_set.load(std::memory_order_relaxed);
-	*result       = set < 0 ? 0 : kWkttShowTexts[set * 2 + (artist ? 0 : 1)];
-	g_song_given.fetch_add(1, std::memory_order_relaxed);
+	const uint32_t song = g_song_no.load(std::memory_order_relaxed);
+	*result             = song == 0 ? 0 : kWkttShowTexts[PairFor(song) * 2 + (artist ? 0 : 1)];
+	(asked == 0 || asked == tuned ? g_song_given : g_song_given_other).fetch_add(1, std::memory_order_relaxed);
 }
 
-void KYTY_SYSV_ABI SongTitleHook(uint64_t* ctx) {
-	reinterpret_cast<NativeFn>(g_title_tramp)(ctx);
-	GiveSongId(ctx, false);
-}
+void KYTY_SYSV_ABI SongTitleHook(uint64_t* ctx) { GiveSong(ctx, g_title_tramp, false); }
 
-void KYTY_SYSV_ABI SongArtistHook(uint64_t* ctx) {
-	reinterpret_cast<NativeFn>(g_artist_tramp)(ctx);
-	GiveSongId(ctx, true);
-}
+void KYTY_SYSV_ABI SongArtistHook(uint64_t* ctx) { GiveSong(ctx, g_artist_tramp, true); }
 
 uint64_t KYTY_SYSV_ABI TextLookupHook(uint64_t handle, uint32_t hash, uint32_t flags, uint64_t extra) {
+	if (hash == APP_NAME_HASH && g_app_name.vtable != 0) {
+		return reinterpret_cast<uint64_t>(&g_app_name);
+	}
 	if (g_line_mode.load(std::memory_order_relaxed) && IsWkttShowText(hash)) {
-		const auto i = static_cast<size_t>(std::find(std::begin(kWkttShowTexts), std::end(kWkttShowTexts), hash) - kWkttShowTexts);
-		GameText&  t = (i & 1) == 0 ? g_song[i / 2].artist : g_song[i / 2].title;
-		if (g_song_set.load(std::memory_order_relaxed) >= 0 && t.vtable != 0) {
+		const uint32_t song = g_song_no.load(std::memory_order_relaxed); // either pair is the song of now
+		const auto     i    = static_cast<size_t>(std::find(std::begin(kWkttShowTexts), std::end(kWkttShowTexts), hash) - kWkttShowTexts);
+		SongTexts&     now  = g_song[song % std::size(g_song)];
+		GameText&      t    = (i & 1) == 0 ? now.artist : now.title;
+		if (song != 0 && t.vtable != 0) {
 			return reinterpret_cast<uint64_t>(&t);
 		}
 	}
@@ -2311,9 +2386,9 @@ uint64_t KYTY_SYSV_ABI TextLookupHook(uint64_t handle, uint32_t hash, uint32_t f
 			__atomic_store_n(reinterpret_cast<uint64_t*>(r + 8), reinterpret_cast<uint64_t>(&kEmptyLine[0]), __ATOMIC_SEQ_CST);
 		}
 	}
-	// The radio HUD polls the current segment's line (caller 0x6D1096B, ~6 times a second): when WKTT's show
+	// The radio HUD polls the current segment's line (HUD_LINE_CALLER, ~6 times a second): when WKTT's show
 	// starts, it makes a new copy of our line, which must be found (and emptied if the name holds the song).
-	if (reinterpret_cast<uint64_t>(__builtin_return_address(0)) - g_base == 0x6D1096Bu) {
+	if (reinterpret_cast<uint64_t>(__builtin_return_address(0)) - g_base == HUD_LINE_CALLER) {
 		static std::atomic<uint32_t> last_seg {0};
 		if (last_seg.exchange(hash, std::memory_order_relaxed) != hash && hash == SHOW_LINE_HASH) {
 			g_copy_event_ms.store(NowMs(), std::memory_order_relaxed);
@@ -2385,6 +2460,51 @@ bool HookFunction(uint64_t rva, const uint8_t* expect, size_t check, size_t keep
 	return true;
 }
 
+// Sends one call (E8, its target within reach) to hook, by way of 12 unused bytes between two functions near it.
+bool HookCall(uint64_t rva, uint64_t hook, uint64_t* original) {
+	const uint64_t at = g_base + rva;
+	uint8_t        op = 0;
+	int32_t        to = 0;
+	if (((at + 1) & 3) != 0 || !Peek(at, &op) || op != 0xE8 || !Peek(at + 1, &to)) {
+		return false;
+	}
+	const uint64_t target = at + 5 + static_cast<uint64_t>(static_cast<int64_t>(to));
+	if (target < g_base || target >= g_base + g_size) {
+		return false;
+	}
+	if (*original != 0 && *original != target) {
+		return false;
+	}
+	static uint64_t                   step = 0; // the same for all the calls
+	constexpr uint64_t                NEAR = 0x4000;
+	static std::array<uint8_t, NEAR * 2> code;
+	const uint64_t                    from = (at & ~15ull) - NEAR;
+	if (step == 0 && Peek(from, &code)) {
+		for (size_t end = 16; end < code.size() && step == 0; end += 16) { // the padding up to where the next function starts
+			const bool free = std::all_of(code.begin() + static_cast<ptrdiff_t>(end) - 14, code.begin() + static_cast<ptrdiff_t>(end), [](uint8_t b) { return b == 0xCC; });
+			if (free && code[end] == 0x55) {
+				step = from + end - 12;
+			}
+		}
+		if (step != 0) {
+			if (mprotect(reinterpret_cast<void*>(step & ~0xFFFull), 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+				step = 0;
+				return false;
+			}
+			uint8_t jump[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0}; // mov rax, hook / jmp rax
+			std::memcpy(jump + 2, &hook, 8);
+			std::memcpy(reinterpret_cast<void*>(step), jump, sizeof(jump));
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		}
+	}
+	if (step == 0 || mprotect(reinterpret_cast<void*>(at & ~0xFFFull), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+		return false;
+	}
+	*original = target;
+	__atomic_store_n(reinterpret_cast<int32_t*>(at + 1), static_cast<int32_t>(static_cast<int64_t>(step - (at + 5))), __ATOMIC_SEQ_CST);
+	return true;
+}
+
 void InstallLookupHook(FILE* log) {
 	const auto on = [](const char* name) {
 		const char* v = std::getenv(name);
@@ -2407,6 +2527,11 @@ void InstallLookupHook(FILE* log) {
 		g_line_mode = HookFunction(RVA_SONG_TITLE, native, 15, 15, reinterpret_cast<uint64_t>(&SongTitleHook), &g_title_tramp) &&
 		              HookFunction(RVA_SONG_ARTIST, native, 15, 15, reinterpret_cast<uint64_t>(&SongArtistHook), &g_artist_tramp);
 		std::fprintf(log, "[Lookup] song %s\n", g_line_mode ? "in its own lines, as the other stations" : "lines not hooked; it goes in the name");
+		if (g_line_mode) {
+			const auto ours = reinterpret_cast<uint64_t>(&StationAsked);
+			const bool all  = HookCall(RVA_SONG_TITLE + SONG_STATION_CALL, ours, &g_station_fn) && HookCall(RVA_SONG_ARTIST + SONG_STATION_CALL, ours, &g_station_fn);
+			std::fprintf(log, "[Lookup] song %s\n", all ? "on any radio of the world" : "only on the player's radio");
+		}
 	}
 	std::fflush(log);
 }
@@ -2415,10 +2540,10 @@ void InstallLookupHook(FILE* log) {
 // {u32 group count, .., +8 groups}; group = 16 control bytes + 16 entries {u32 hash, u32, u64 text object};
 // group index (hash >> 7) & (count-1), control byte hash & 0x7F, negative = free; probing goes to the next
 // group and stops at the first group with a free byte (as the game's 0x8BE9B30 does).
-constexpr uint64_t RVA_STORE_COUNT  = 0xE76B244;
-constexpr uint64_t RVA_STORE_BITMAP = 0xE76B258;
-constexpr uint64_t RVA_STORE_POOL   = 0xE76B238;
-constexpr uint64_t RVA_STORE_STRIDE = 0xE76B240;
+uint64_t RVA_STORE_COUNT  = 0xE76B244;
+uint64_t RVA_STORE_BITMAP = 0xE76B258;
+uint64_t RVA_STORE_POOL   = 0xE76B238;
+uint64_t RVA_STORE_STRIDE = 0xE76B240;
 
 uint64_t StoreHeader(uint32_t idx) {
 	uint32_t count = 0, stride = 0;
@@ -2661,7 +2786,9 @@ void Watch() {
 						}
 					}
 				}
-				UpdateIcon(w.mgr, g_target_hash.load(), w.radio_on == 1 && w.sound_id == g_target.load(), log);
+				// The radio manager often has no station while ours plays (the radio at home, some cars): the sound decides too.
+				UpdateIcon(w.mgr, g_target_hash.load(),
+				           (w.radio_on == 1 && w.sound_id == g_target.load()) || (g_inject.load() && g_heard.load()), log);
 				{
 					static uint64_t said = 0;
 					const uint64_t  n    = g_lookup_subst.load();
@@ -2702,6 +2829,14 @@ void Watch() {
 						said = n;
 						std::fprintf(log, "[Lookup] the game asks for our song\n");
 						std::fflush(log);
+					}
+					static uint32_t other = 0;
+					static int64_t  other_at = 0;
+					if (const uint32_t n = g_song_given_other.load(); n != other && NowMs() > other_at) {
+						std::fprintf(log, "[Lookup] the game asks for our song, for a radio that is not the player's (%u times)\n", n);
+						std::fflush(log);
+						other    = n;
+						other_at = NowMs() + 30000;
 					}
 				}
 				ServePeek();
@@ -2759,6 +2894,7 @@ void Watch() {
 				last_audio  = std::chrono::steady_clock::now();
 			}
 			const bool audible = std::chrono::steady_clock::now() - last_audio < std::chrono::milliseconds(600);
+			g_heard = audible;
 			const bool want    = g_inject.load() ? audible : now.radio_on == 1 && now.sound_id == g_target.load() && audible;
 			if (want != on_target) {
 				on_target = want;
@@ -2961,8 +3097,32 @@ void SpeakerEvent(const Json& e) {
 	if (type == "playback_state" || type == "playback_changed") {
 		g_track.playing = e["status"].str == "playing" || e["status"].str == "buffering";
 	}
+	const auto number = [](const Json& j, int64_t none) { return j.str.empty() || std::strchr("-0123456789", j.str[0]) == nullptr ? none : std::strtoll(j.str.c_str(), nullptr, 10); };
+	if (const Json& at = e["position"]; !at["position_ms"].str.empty()) {
+		g_player.position_ms = number(at["position_ms"], 0);
+		g_player.at_ms       = NowMs();
+		struct timespec ts {};
+		clock_gettime(CLOCK_REALTIME, &ts);
+		const int64_t old = ts.tv_sec * 1000ll + ts.tv_nsec / 1000000 - number(at["timestamp_ms"], 0);
+		if (g_track.playing && old > 0 && old < 3600000) { // it says when it was there
+			g_player.at_ms -= old;
+		}
+	}
+	g_player.volume = static_cast<int>(number(e["volume"], g_player.volume));
+	if (const Json& o = e["options"]; !o["repeat"].str.empty()) {
+		g_player.repeat  = o["repeat"].str;
+		g_player.shuffle = o["shuffle"].str == "true";
+	}
+	if (const std::string& from = e["context"]["decorations"]["identity"]["name"].str; type == "playback_state" || !from.empty()) {
+		g_player.context = from;
+	}
 	if (type != "playback_state" && type != "track_changed") {
 		return;
+	}
+	g_player.duration_ms = number(e["item"]["decorations"]["playback"]["duration_ms"], 0);
+	if (type == "track_changed" && e["position"]["position_ms"].str.empty()) {
+		g_player.position_ms = 0;
+		g_player.at_ms       = NowMs();
 	}
 	const Json& d   = e["item"]["decorations"];
 	g_track.id      = e["item"]["uri"].str;
@@ -3029,10 +3189,38 @@ void SpeakerThread() {
 	}
 }
 
-// Waits for the game in memory (Kyty maps its image at 0x900000000), checks that it is the version we know, then starts.
+#include "phone.inl"
+
+// PPSA01547 01.003.001: the same code and tables, at other addresses.
+void UseVersion0103() {
+	RVA_RADIO_MGR     = 0xDC08A10;
+	RVA_CALLBACK_VT   = 0xA24A5E8;
+	RVA_TEXT_VT       = 0xA313E10;
+	RVA_WAVE_VTABLE   = 0xA2F1688;
+	RVA_GENERATEFRAME = 0x5CC5E0;
+	RVA_MIXER         = 0xDC5F198;
+	RVA_ICON_BUCKETS  = 0xE296290;
+	RVA_ICON_COUNTS   = 0xE294280;
+	RVA_ICON_PAGES    = 0xE293280;
+	RVA_ICON_SLOTS    = 0xE68B960;
+	RVA_ICON_TEX_VT   = 0xA2F4D40;
+	RVA_EVENT_MGR     = 0xE684FF0;
+	RVA_PAD0          = 0xDF7FCB0;
+	RVA_TEXT_LOOKUP   = 0x1E19C40;
+	RVA_SONG_TITLE    = 0x69F5BB0;
+	RVA_SONG_ARTIST   = 0x69F85E0;
+	RVA_STORE_COUNT   = 0xE687974;
+	RVA_STORE_BITMAP  = 0xE687988;
+	RVA_STORE_POOL    = 0xE687968;
+	RVA_STORE_STRIDE  = 0xE687970;
+	WHEEL_LABEL_CALLER = 0x3E73E04;
+	HUD_LINE_CALLER    = 0x6C2AEAB;
+}
+
+// Waits for the game in memory (Kyty maps its image at 0x900000000), checks that it is a version we know, then starts.
 void WaitForGame() {
 	constexpr uint64_t base       = 0x900000000;
-	constexpr uint64_t image_size = 0x8F6C000; // code
+	uint64_t           image_size = 0x8F6C000; // code
 	constexpr uint8_t  code[14]   = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48};
 	struct Bytes {
 		uint8_t b[14];
@@ -3041,6 +3229,10 @@ void WaitForGame() {
 		std::this_thread::sleep_for(std::chrono::milliseconds(200));
 		Bytes    now {};
 		uint64_t slot = 0;
+		if (Peek(base + 0xA2F1688, &slot) && slot == base + 0x5CC5E0) { // 01.003.001's wave player vtable
+			UseVersion0103();
+			image_size = 0x8ECC000;
+		}
 		// The text lookup's first bytes, and a vtable entry that is right only once the image is relocated.
 		if (Peek(base + RVA_TEXT_LOOKUP, &now) && std::memcmp(now.b, code, sizeof(code)) == 0 && Peek(base + RVA_WAVE_VTABLE, &slot) &&
 		    slot == base + RVA_GENERATEFRAME) {
@@ -3051,13 +3243,16 @@ void WaitForGame() {
 				if (Speaker() != nullptr) {
 					std::thread(SpeakerThread).detach();
 				}
+				if (image_size == 0x8ECC000) { // 01.003.001
+					std::thread(Phone::Start).detach();
+				}
 			}
 			Watch();
 			return;
 		}
 	}
 	if (FILE* log = OpenLog(); log != nullptr) {
-		std::fprintf(log, "[Radio] GTA VI 01.002.001 not found in memory: the mod stays off, nothing was changed\n");
+		std::fprintf(log, "[Radio] GTA VI 01.002.001 or 01.003.001 not found in memory: the mod stays off, nothing was changed\n");
 		std::fclose(log);
 	}
 }

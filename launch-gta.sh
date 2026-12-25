@@ -5,6 +5,7 @@ MOD=$(cd "$(dirname "$0")" && pwd)
 # Settings for this PC, see settings.example
 GAME=$HOME/Games/PS5/PPSA38500.zar PLAYER=Player SOURCE=app
 [ -f "$MOD/settings.local" ] && . "$MOD/settings.local"
+ID=$(basename "$GAME" | grep -oE "PPSA[0-9]{5}" | head -n 1); ID=${ID:-PPSA38500}
 PKG=${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Native/package
 
 if [ "${KYTY_RADIO_MOD:-spotify}" != 0 ]; then
@@ -24,11 +25,13 @@ export KYTY_APR_LOOKAHEAD=${KYTY_APR_LOOKAHEAD:-3}
 if [ "${KYTY_LOG:-0}" = 1 ]; then PRINTF=Console; else PRINTF=Silent; fi
 PRESENT=$(sed -n "s/^present_mode=//p" "$HOME/.config/Kyty/Kyty.ini" 2>/dev/null); PRESENT=${PRESENT:-Fifo}
 # DLC licences, one per line in this file (the stock launcher skips them in --launcher mode)
-DLC=$HOME/.config/KytyPS5-Native/addcont/PPSA38500; [ -f "$DLC" ] || DLC=/dev/null
+DLC=$HOME/.config/KytyPS5-Native/addcont/$ID; [ -f "$DLC" ] || DLC=/dev/null
 while read -r dlc _; do
 	case "$dlc" in ''|'#'*) continue ;; esac
 	set -- --addcont "$dlc" "$@"
 done < "$DLC"
+PATCH=$HOME/.config/KytyPS5-Native/patches/$ID.xml
+[ -f "$PATCH" ] && set -- --game-patch "$PATCH" "$@"
 mkdir -p "$PKG" && cd "$PKG" || exit 1
 # /usr/bin/kytyps5-run refreshes the user's copy after a Kyty update, then starts the game
 exec /usr/bin/kytyps5-run "$GAME" --launcher -- \
@@ -37,5 +40,4 @@ exec /usr/bin/kytyps5-run "$GAME" --launcher -- \
 	--fullscreen --hide-cursor --flush-draws 0 --trophy-duration 6 --shader-cache --vblank-frequency 60 \
 	--console-language 3 --shader-log-direction Silent --shader-log-folder _Shaders \
 	--command-buffer-dump-folder _Buffers --printf-direction "$PRINTF" --printf-output-file _kyty.txt \
-	--game "$GAME" \
-	--game-patch "$HOME/.config/KytyPS5-Native/patches/PPSA38500.xml" "$@"
+	--game "$GAME" "$@"

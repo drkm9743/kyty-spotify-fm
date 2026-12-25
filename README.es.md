@@ -8,7 +8,7 @@ También hay una versión alternativa para usuarios Premium que no necesita la a
 
 ![preview](preview.jpg)
 
-De momento solo funciona con **PPSA38500 01.002.001**. Con otra versión no hace nada.
+Funciona con **PPSA01547 01.003.001** y **PPSA38500 01.002.001**. Con otra versión no hace nada.
 
 ## Instalar
 
@@ -50,15 +50,25 @@ Si usas `ufw`, el script abre el puerto para tu red mientras emparejas y lo cier
 
 La clave es personal, no la compartas. Se guarda en `~/.local/share/kyty-spotify-fm`. Cada versión de Soloist caduca a los 90 días; el script la renueva solo.
 
+## App del móvil
+
+El móvil del juego tiene una app "Spotify Connect" con la portada, los botones de reproducción, aleatorio, repetir y volumen. De momento solo en PPSA01547.
+
+Izquierda y derecha para moverte, X para pulsar, arriba y abajo para el volumen, círculo para cerrar. Con el altavoz, triángulo enseña la cola.
+
+Usa la letra Noto. Si tienes instalada la app de Spotify, con `python3 letters.py` (necesita `python-fonttools`) usa la de Spotify.
+
+Para jugar sin la app: `KYTY_RADIO_PHONE=0 ./launch-gta.sh`
+
 ## Otras cosas
 
 Para jugar sin el mod: `KYTY_RADIO_MOD=0 ./launch-gta.sh`
 
-Si algo falla, los logs están en `$XDG_RUNTIME_DIR`: `kyty-radio.log` y, con el altavoz, `kyty-speaker.log`.
+Si algo falla, los logs están en `$XDG_RUNTIME_DIR`: `kyty-radio.log`, `kyty-phone.log` y, con el altavoz, `kyty-speaker.log`.
 
 ## Gracias a
 
-[MastaG](https://github.com/MastaG/KytyPS5-Native) por KytyPS5-Native, radio305-ps5 por documentar la radio del juego, y [stb_image](https://github.com/nothings/stb).
+[MastaG](https://github.com/MastaG/KytyPS5-Native) por KytyPS5-Native, radio305-ps5 por documentar la radio del juego, y [stb_image y stb_truetype](https://github.com/nothings/stb).
 
 ## Aviso legal
 
