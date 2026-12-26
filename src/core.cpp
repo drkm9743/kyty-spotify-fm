@@ -21,7 +21,7 @@ int64_t Snapshot::position() const {
 }
 
 std::atomic<int>  g_source {kApp};
-std::atomic<bool> g_on {false}, g_heard {false}, g_direct {false}, g_speaker_active {false}, g_app_there {false};
+std::atomic<bool> g_on {false}, g_heard {false}, g_speaker_active {false}, g_app_there {false};
 std::atomic<int>  g_app_volume {100};
 std::mutex        g_track_lock;
 Track             g_track;

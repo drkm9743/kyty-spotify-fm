@@ -3,6 +3,7 @@
 //   core.cpp     this, without anything of Windows or the game
 //   windows.cpp  the Spotify app and Soloist (the "GTA VI" speaker) on Windows
 //   station.cpp  the station on the game's radio
+//   tiles.cpp    our pictures inside the game: the wheel's and the phone's
 //   phone.cpp    the app on the in-game phone
 //   plugin.cpp   the plugin itself and its settings
 #pragma once
@@ -40,7 +41,6 @@ enum Source { kApp, kSpeaker };
 extern std::atomic<int>  g_source;
 extern std::atomic<bool> g_on;             // the station is there
 extern std::atomic<bool> g_heard;          // the station sounds in the game now
-extern std::atomic<bool> g_direct;         // the game makes no sound for it: Spotify plays by itself, at its own volume
 extern std::atomic<bool> g_speaker_active; // Spotify plays on our speaker (and not on another device)
 extern std::atomic<bool> g_app_there;      // the Spotify app answers
 extern std::atomic<int>  g_app_volume;     // 0 to 100: what the phone's arrows change with the app as the source
@@ -101,9 +101,25 @@ void        SpeakerName(const std::string& name);
 // ---- station.cpp
 bool StationOn();                           // script thread; false: not this version of the game
 void RadioFrame(int64_t now);               // script thread, each frame
-void DrawWheel(float width, float height); // the cover on the radio wheel, while it is open
+void DrawWheel(float width, float height); // over the wheel, only what the game does not show yet
 void StationOff();                          // everything as it was
 void Tune();                                // the player's radio to it
+
+// ---- tiles.cpp
+namespace Tiles {
+std::vector<uint32_t> LogoTile();                      // 256 x 256, ARGB
+std::vector<uint32_t> CoverTile(const Picture& from);
+std::vector<uint8_t>  Encode(const std::vector<uint32_t>& argb, int side, bool bc3); // as the game holds it: BC3 or BC7
+bool                  Loaded(uint64_t image, uint64_t key);
+void                  Start();     // its thread makes them ready
+void                  Stop();      // the game's own again
+bool                  PhoneIcon(); // the game draws our icon itself
+int                   PhoneIconReads(); // how often it took it, -1: it cannot
+// Script thread, each frame: the wheel's picture for our station. WANT: 0 the logo, else the cover of that number.
+void Wheel(uint64_t image, uint64_t manager, uint32_t station, bool open, int want, int64_t now);
+bool Shown(int want, int64_t now); // the wheel has that one
+void Leave(uint32_t station);
+} // namespace Tiles
 
 // ---- phone.cpp
 namespace Phone {

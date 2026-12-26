@@ -16,7 +16,7 @@
 #include <iterator>
 #include <utility>
 
-#define SPOTIFY_FM_VERSION "1.0"
+#define SPOTIFY_FM_VERSION "1.2"
 
 static HMODULE g_module;
 void*          Module() { return g_module; }

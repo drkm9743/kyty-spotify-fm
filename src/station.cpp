@@ -1,8 +1,8 @@
 // kyty-spotify-fm on Windows: GTA VI for Xbox (1.0.2.1) under Vodka, as a plugin of ViceHook.
-// The station on the game's radio. The console version takes the place of WKTT; here it is a station the game has but hides ("Thrillbilly Mud Club
-// Radio"), shown last on the wheel as SPOTIFY: no station of the game is lost. The game plays it like any other (the car's
-// speakers, the fades, the radio's volume); a hook on its wave players puts Spotify's music in place of its songs, and the
-// text labels of those songs show Spotify's. The addresses are those of build 1.0.2.1, checked before use.
+// The station on the game's radio, in the place of WKTT (the talk radio) as in the console version: its name, its picture on the
+// wheel (tiles.cpp) and what it plays are Spotify's. The game plays it like any other (the car's speakers, the fades, the
+// radio's volume); a hook on its wave players puts Spotify's music in place of its shows, and the song's name goes where
+// theirs were. The addresses are those of build 1.0.2.1, checked before use.
 #include "common.h"
 #include "spotify_fm.h"
 
@@ -18,11 +18,12 @@
 namespace Fm {
 namespace {
 
-constexpr uint32_t kHost = 0xfd094486; // the station: its hash, and the label of its name
-constexpr std::array<uint32_t, 18> kTitles = {0x9b0c45a6, 0xf2241fb2, 0xf588243a, 0xceb4879e, 0x82732c2a, 0x78849147, 0x634e66f2, 0xd377332b, 0x337d6d4e,
-                                              0xc06d978c, 0x2019d4a7, 0xfa937b93, 0x8a0a1dee, 0x5094c646, 0x1882e3b3, 0xeb4eef41, 0xab1b1501, 0x9851c6bc};
-constexpr std::array<uint32_t, 21> kArtists = {0x64cbd8f6, 0xf274a057, 0xfdb8349e, 0x9578152a, 0xe7be76d3, 0xe87f70d3, 0xdbf7d83b, 0x97bcbb3b, 0xc5691133, 0x681ae6e4, 0xe936e6ea,
-                                               0x4979195d, 0xb37a708a, 0x89dfb8d7, 0xaf9191d2, 0xe54bfe66, 0x5b0574d3, 0x3ddb886e, 0xd8109827, 0x004530ec, 0x6f08f427};
+constexpr uint32_t kHost = 0x8aa15692; // the station, radio_wktt: its hash, and the label of its name
+// The labels of its two shows, for the lines under its name on the wheel: the artist's and the title's.
+struct Lines {
+	uint32_t artist, title;
+};
+constexpr std::array<Lines, 2> kLines {{{0x65ef30ee, 0xe43aab83}, {0x75224c64, 0x4b907935}}};
 
 // In the game's image
 constexpr uint64_t kManager = 0xab5cdf8; // -> the radio manager
@@ -30,16 +31,26 @@ constexpr uint64_t kCount   = 0x4c08390; // mov rax, [kManager]; mov eax, [rax +
 constexpr uint64_t kMixer   = 0xa923120; // -> +0x28: the sound buffers, 256 floats each
 constexpr uint64_t kPlayer  = 0x34eb0;   // a wave player's GenerateFrame
 constexpr std::array<uint8_t, 27> kPlayerCode = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x78, 0x01, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00};
+constexpr uint64_t kTitle   = 0x4c0bbd0; // (radio) -> the label of the title it plays, 0: none
+constexpr uint64_t kArtist  = 0x4c0bd00; // and of the artist
+constexpr std::array<uint8_t, 27> kLineCode = {0x56, 0x48, 0x83, 0xec, 0x50, 0x48, 0x8b, 0x01, 0x48, 0x8b, 0x49, 0x08, 0x48, 0x89, 0x44, 0x24, 0x28, 0x48, 0x89, 0x4c, 0x24, 0x30, 0x48, 0x85, 0xc0, 0x74, 0x74};
+constexpr uint64_t kRadioOf = 0x4fd4560; // (the manager) -> the radio the player has: the car's, the headphones', the one at home
+constexpr std::array<uint8_t, 14> kRadioCode = {0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x8b, 0x89, 0xa0, 0x0f, 0x00, 0x00};
 // The manager: stations +0x40, how many +0x840, on the wheel +0x964, the list changed +0x978, those who follow the wheel +0xd70
-// (+0x14 how many, +0x18 their addresses). A station: sound id +8, its data +0x360. The data: flags +1 (bits 4-5: hidden),
-// hash +8, order +0xc. A wave player: its buffers +8, sound id +0x34, channels +0x78.
-constexpr uint64_t kStations = 0x40, kStationCount = 0x840, kChanged = 0x978, kFollowers = 0xd70, kSoundId = 8, kData = 0x360;
+// (+0x14 how many, +0x18 their addresses). A station: sound id +8, its data +0x360. The data: hash +8. A wave player: its
+// buffers +8, sound id +0x34, channels +0x78. A radio: its station +0x1c0 (kept while it is off), on +0x200 (1; 2: off),
+// which the game copies to +0x3d7 (0x24323a8). (+0x3d8 is something else: it can be 0 with the radio on.)
+constexpr uint64_t kStations = 0x40, kStationCount = 0x840, kFollowers = 0xd70, kSoundId = 8, kData = 0x360;
 
 uint64_t          g_image = 0;
 int               g_hook = 0;
 bool              g_refused = false; // not this build
+bool              g_radio_known = false;
 std::atomic<int>  g_sound {-1};      // the station's sound id
 std::atomic<uint32_t> g_ours {0}, g_all {0}; // blocks made for it, and by any wave player
+std::atomic<int>  g_channels {0};    // of its wave
+std::atomic<bool> g_mine {false};    // the player's radio is on, and on it
+std::atomic<uint32_t> g_song {0};    // counts the songs; 0: none
 
 bool Read(uint64_t address, void* out, size_t size) { return address >= 0x10000 && address < 0x7fffffffffffull && memRead(reinterpret_cast<const void*>(address), out, size) != FALSE; }
 
@@ -71,6 +82,7 @@ uint64_t __attribute__((ms_abi)) GenerateHook(uint64_t self, uint64_t a, uint64_
 	const auto     n     = *reinterpret_cast<const volatile uint16_t*>(self + 0x78);
 	if (pool == 0 || n == 0 || n > 16) return r;
 	g_ours.fetch_add(1, std::memory_order_relaxed);
+	g_channels.store(n, std::memory_order_relaxed);
 	// One wave player of the station plays the music; the others are silent (copies would add up). Another one takes over
 	// after 20 ms without a call.
 	float          block[2][256];
@@ -97,6 +109,28 @@ uint64_t __attribute__((ms_abi)) GenerateHook(uint64_t self, uint64_t a, uint64_
 	return r;
 }
 
+// ---- the song's name, for whoever asks the game what a radio plays (its wheel does)
+
+using LineOf = uint32_t(__attribute__((ms_abi))*)(uint64_t, uint64_t, uint64_t, uint64_t);
+LineOf g_title = nullptr, g_artist = nullptr;
+
+// The game writes the lines again only when their labels are new to it: two songs in a row have different ones.
+uint32_t Line(uint32_t given, bool artist) {
+	if (!g_on) return given;
+	const bool ours = std::any_of(kLines.begin(), kLines.end(), [given](const Lines& l) { return given == l.artist || given == l.title; });
+	if (!ours && (given != 0 || !g_mine)) return given; // (0: WKTT's own ads have no lines)
+	const uint32_t song = g_song;
+	if (song == 0) return 0;
+	const Lines& l = kLines[song & 1u];
+	return artist ? l.artist : l.title;
+}
+uint32_t __attribute__((ms_abi)) TitleHook(uint64_t radio, uint64_t b, uint64_t c, uint64_t d) { return Line(g_title(radio, b, c, d), false); }
+uint32_t __attribute__((ms_abi)) ArtistHook(uint64_t radio, uint64_t b, uint64_t c, uint64_t d) { return Line(g_artist(radio, b, c, d), true); }
+
+int Hook(uint64_t at, void* to, void** was, const uint8_t* code, size_t size) {
+	return hookInstall(static_cast<HMODULE>(Module()), reinterpret_cast<void*>(g_image + at), to, was, code, static_cast<int>(size));
+}
+
 bool Install() {
 	if (g_hook > 0) return true;
 	if (g_refused) return false;
@@ -106,41 +140,46 @@ bool Install() {
 	const bool there = Read(g_image + kCount, code.data(), code.size()) && code[0] == 0x48 && code[1] == 0x8b && code[2] == 0x05 && to == kManager && code[7] == 0x8b && code[8] == 0x80 &&
 	                   code[9] == 0x64 && code[10] == 0x09 && code[13] == 0xc3;
 	if (there) {
-		g_hook = hookInstall(static_cast<HMODULE>(Module()), reinterpret_cast<void*>(g_image + kPlayer), reinterpret_cast<void*>(&GenerateHook), reinterpret_cast<void**>(&g_generate), kPlayerCode.data(),
-		                     static_cast<int>(kPlayerCode.size()));
+		g_hook = Hook(kPlayer, reinterpret_cast<void*>(&GenerateHook), reinterpret_cast<void**>(&g_generate), kPlayerCode.data(), kPlayerCode.size());
 	}
 	g_refused = g_hook <= 0;
 	if (g_refused) Log("Spotify FM: the radio of this version of the game is not known (%s)", there ? "its sound" : "its list");
+	if (!g_refused) {
+		const int title  = Hook(kTitle, reinterpret_cast<void*>(&TitleHook), reinterpret_cast<void**>(&g_title), kLineCode.data(), kLineCode.size());
+		const int artist = Hook(kArtist, reinterpret_cast<void*>(&ArtistHook), reinterpret_cast<void**>(&g_artist), kLineCode.data(), kLineCode.size());
+		if (title <= 0 || artist <= 0) Log("Spotify FM: the song's name cannot be shown on the wheel in this version of the game");
+		std::array<uint8_t, kRadioCode.size()> radio {};
+		g_radio_known = Read(g_image + kRadioOf, radio.data(), radio.size()) && radio == kRadioCode;
+		if (!g_radio_known) Log("Spotify FM: whether the radio is on is not known in this version of the game");
+	}
 	return !g_refused;
 }
 
 // ---- the station
 
 struct Station {
-	uint64_t manager = 0, station = 0, data = 0;
-	uint32_t flags = 0, order = 0; // the game's own
-	uint64_t of = 0;               // the data they are of
-	int      place = -1;           // in the manager's list
+	uint64_t manager = 0, station = 0;
+	int      place = -1; // in the manager's list
 };
 Station     g_station;
 std::string g_said_name, g_said_title, g_said_artist;
 bool        g_labels = false;
 
-// Finds the station and shows it on the wheel, the last one. Every second: a load makes the radio anew.
+uint64_t Manager() { return At<uint64_t>(g_image + kManager); }
+bool     There() { return g_station.station != 0 && Manager() == g_station.manager && At<uint64_t>(g_station.manager + kStations + 8 * static_cast<uint64_t>(g_station.place)) == g_station.station; }
+
+// Finds the station. Every second: a load makes the radio anew.
 void Attach() {
-	Station&       s       = g_station;
-	const uint64_t manager = At<uint64_t>(g_image + kManager);
-	if (manager == 0) return;
-	if (manager == s.manager && s.station != 0 && At<uint64_t>(manager + kStations + 8 * static_cast<uint64_t>(s.place)) == s.station) {
+	Station& s = g_station;
+	if (There()) {
 		const int sound = At<uint16_t>(s.station + kSoundId);
 		g_sound         = sound == 0 || sound == 0xffff ? -1 : sound; // (0xffff: what every wave player that is not a station's has)
-		if (const uint32_t f = At<uint32_t>(s.data + 1); (f & 0x30u) == 0x10u) {
-			Put(s.data + 1, f & ~0x30u);
-			Put<uint8_t>(manager + kChanged, 1);
-		}
 		return;
 	}
-	g_sound              = -1;
+	s       = {};
+	g_sound = -1;
+	const uint64_t manager = Manager();
+	if (manager == 0) return;
 	const uint32_t count = At<uint32_t>(manager + kStationCount);
 	for (uint32_t i = 0; i < count && i < 256; i++) {
 		const uint64_t station = At<uint64_t>(manager + kStations + 8 * static_cast<uint64_t>(i));
@@ -148,75 +187,76 @@ void Attach() {
 		if (data == 0 || At<uint32_t>(data + 8) != kHost) continue;
 		const int sound = At<uint16_t>(station + kSoundId);
 		if (sound == 0 || sound == 0xffff) return; // still loading
-		if (s.of != data) {
-			s.of    = data;
-			s.flags = At<uint32_t>(data + 1);
-			s.order = At<uint32_t>(data + 0xc);
-		}
-		s.manager = manager;
-		s.station = station;
-		s.data    = data;
-		s.place   = static_cast<int>(i);
-		uint32_t f = At<uint32_t>(data + 1) & ~0x30u;
-		if ((f & 0xcu) == 4u) f &= ~0xcu;
-		Put(data + 1, f);
-		Put<uint32_t>(data + 0xc, 99000);
-		Put<uint8_t>(manager + kChanged, 1); // the game sorts its list again
+		s       = {manager, station, static_cast<int>(i)};
 		g_sound = sound;
-		Log("Spotify FM: the station is on the wheel (%u of %u, sound %d, flags %#x -> %#x)", i, count, sound, s.flags, f);
+		Log("Spotify FM: the station is there (%u of %u, sound %d)", i, count, sound);
 		return;
 	}
 	static uint64_t told = 0;
-	if (count != 0 && std::exchange(told, manager) != manager) Log("Spotify FM: the station that lends its place is not among the %u of this game", count);
+	if (count != 0 && std::exchange(told, manager) != manager) Log("Spotify FM: WKTT is not among the %u stations of this game", count);
 }
 
 void Detach() {
-	Station& s = g_station;
-	g_sound    = -1;
-	if (s.manager != 0 && At<uint64_t>(g_image + kManager) == s.manager && At<uint64_t>(s.manager + kStations + 8 * static_cast<uint64_t>(s.place)) == s.station) {
-		const uint32_t f = At<uint32_t>(s.data + 1);
-		Put(s.data + 1, (f & ~0x3cu) | (s.flags & 0x3cu));
-		if (At<uint32_t>(s.data + 0xc) == 99000) Put(s.data + 0xc, s.order);
-		Put<uint8_t>(s.manager + kChanged, 1);
-	}
-	s = {};
+	g_sound = -1;
+	g_mine  = false;
+	g_song  = 0;
+	if (There()) Tiles::Leave(kHost);
+	g_station = {};
 	if (std::exchange(g_labels, false)) {
 		textLabelClear(kHost);
-		for (const uint32_t k: kTitles) textLabelClear(k);
-		for (const uint32_t k: kArtists) textLabelClear(k);
+		for (const Lines& l: kLines) textLabelClear(l.artist), textLabelClear(l.title);
 	}
 	g_said_title.clear();
 	g_said_artist.clear();
 }
 
-// The lines under the station's name: the labels of all of its songs say Spotify's.
+// The station's name and the lines under it.
 void Texts() {
 	Track       t;
 	const bool  any    = ReadTrack(&t);
-	std::string title  = any ? WheelField(t.title, 120) : " ";
-	std::string artist = any ? GameUpper(WheelField(t.artist, 300)) : " "; // (the game writes them so)
-	if (title.empty()) title = " ";
-	if (artist.empty()) artist = " ";
+	std::string title  = any ? WheelField(t.title, 120) : "";
+	std::string artist = any ? GameUpper(WheelField(t.artist, 300)) : ""; // (the game writes them so)
 	if (const std::string name = WheelField(Set().name, 40); !g_labels || name != g_said_name) {
 		g_labels    = true;
 		g_said_name = name;
 		if (!textLabelSet(kHost, name.c_str())) Log("Spotify FM: ViceHook does not change the game's texts here");
 	}
-	if (title != g_said_title) {
-		for (const uint32_t k: kTitles) textLabelSet(k, title.c_str());
-		g_said_title = title;
-		Log("Spotify FM: now \"%s\" / \"%s\"", title.c_str(), artist.c_str());
+	if (title == g_said_title && artist == g_said_artist) return;
+	g_said_title  = title;
+	g_said_artist = artist;
+	if (title.empty() && artist.empty()) {
+		g_song = 0;
+		return;
 	}
-	if (artist != g_said_artist) {
-		for (const uint32_t k: kArtists) textLabelSet(k, artist.c_str());
-		g_said_artist = artist;
+	for (const Lines& l: kLines) {
+		textLabelSet(l.title, title.empty() ? " " : title.c_str());
+		textLabelSet(l.artist, artist.empty() ? " " : artist.c_str());
 	}
+	static uint32_t songs = 0;
+	g_song = ++songs == 0 ? ++songs : songs;
+	Log("Spotify FM: now \"%s\" / \"%s\"", title.c_str(), artist.c_str());
 }
 
-// The station of the player's radio (its place in the list), -1 when it is off.
-int PlayerStation() {
+// The player's radio: the station it is set to (its place in the list, -1: none), and whether it is on. The game keeps the
+// station while the radio is off.
+struct Radio {
+	int  place = -1;
+	bool on    = false;
+};
+Radio PlayerRadio() {
+	Radio     r;
 	const int now = AUDIO::GET_PLAYER_RADIO_STATION_INDEX() & 0xff;
-	return now == 0xff ? -1 : now;
+	r.place       = now == 0xff ? -1 : now;
+	const uint64_t manager = Manager();
+	if (r.place < 0 || manager == 0) return r;
+	if (!g_radio_known) {
+		r.on = true;
+		return r;
+	}
+	using Of             = uint64_t(__attribute__((ms_abi))*)(uint64_t);
+	const uint64_t radio = reinterpret_cast<Of>(g_image + kRadioOf)(manager);
+	r.on                 = radio != 0 && At<uint32_t>(radio + 0x200) == 1 && At<uint8_t>(radio + 0x3d7) == 1;
+	return r;
 }
 
 struct Watch {
@@ -224,13 +264,16 @@ struct Watch {
 	uint32_t ours = 0, ours_second = 0, all_second = 0;
 	int      quiet = 0;
 	bool     tried = false, wants = false;
+	int      same = 0;       // how long it wants something else than it does
+	int64_t  wheel_at = 0;   // when the wheel was last open
+	bool     wheel = false, here = false; // it is open; the player's radio is set to the station
 };
 Watch g_watch;
 
 // Is the radio wheel open? Its script follows the manager while it is.
 bool WheelOpen() {
 	const uint64_t manager = g_station.manager;
-	if (manager == 0 || At<uint64_t>(g_image + kManager) != manager) return false;
+	if (!There()) return false;
 	const uint32_t n    = At<uint32_t>(manager + kFollowers + 0x14);
 	const uint64_t list = At<uint64_t>(manager + kFollowers + 0x18);
 	if (n == 0 || n > 64 || list == 0) return false;
@@ -252,63 +295,49 @@ bool WheelOpen() {
 	return open;
 }
 
-int g_cover_texture = -1, g_logo_texture = -1, g_cover_of = -1;
-
-// The cover as the wheel shows it: 256 x 256.
-void CoverTexture() {
-	int        gen  = 0;
-	const auto from = GetCover(&gen);
-	if (gen == g_cover_of) return;
-	g_cover_of = gen;
-	if (from == nullptr) return;
-	constexpr int         N = 256;
-	std::vector<uint32_t> px(static_cast<size_t>(N) * N);
-	const int             side = std::min(from->w, from->h);
-	for (int y = 0; y < N; y++) {
-		for (int x = 0; x < N; x++) {
-			const int x0 = x * side / N, x1 = std::max((x + 1) * side / N, x0 + 1), y0 = y * side / N, y1 = std::max((y + 1) * side / N, y0 + 1);
-			uint32_t  sum[3] = {}, n = 0;
-			for (int j = y0; j < y1; j++) {
-				for (int i = x0; i < x1; i++, n++) {
-					for (size_t c = 0; c < 3; c++) sum[c] += from->rgb[(static_cast<size_t>(j) * static_cast<size_t>(from->w) + static_cast<size_t>(i)) * 3 + c];
-				}
-			}
-			px[static_cast<size_t>(y) * N + static_cast<size_t>(x)] = 0xff000000u | (sum[0] / n) << 16u | (sum[1] / n) << 8u | sum[2] / n;
-		}
-	}
-	if (g_cover_texture < 0) g_cover_texture = createTextureFromPixels(px.data(), N, N);
-	else setTexturePixels(g_cover_texture, px.data(), N, N);
+// Which picture the wheel should have: the cover's number while the station plays a song, 0 (Spotify's logo) else.
+int WantedPicture() {
+	Track t;
+	int   gen = 0;
+	return Set().cover && g_heard && ReadTrack(&t) && t.playing && GetCover(&gen) != nullptr ? gen : 0;
 }
 
-int LogoTexture() { // without a song: Spotify's logo, as the console's station had
-	if (g_logo_texture >= 0) return g_logo_texture;
-	constexpr int         N = 256, D = 184;
-	std::vector<uint32_t> px(static_cast<size_t>(N) * N, 0xff121212u);
-	const auto&           logo = Phone::Logo(D);
-	for (size_t i = 0; i < logo.size() / 4; i++) {
-		uint32_t&      to = px[((N - D) / 2 + i / D) * N + (N - D) / 2 + i % D];
-		const uint32_t a = logo[i * 4 + 3], b = 255 - a;
-		to = 0xff000000u | ((logo[i * 4] * a + 0x12 * b) / 255) << 16u | ((logo[i * 4 + 1] * a + 0x12 * b) / 255) << 8u | (logo[i * 4 + 2] * a + 0x12 * b) / 255;
+int  g_cover_texture = -1, g_logo_texture = -1, g_cover_of = 0;
+
+int Texture(int want) { // the same pictures, to paint
+	if (want == 0) {
+		if (g_logo_texture < 0) g_logo_texture = createTextureFromPixels(Tiles::LogoTile().data(), 256, 256);
+		return g_logo_texture;
 	}
-	return g_logo_texture = createTextureFromPixels(px.data(), N, N);
+	if (want != g_cover_of) {
+		int        gen  = 0;
+		const auto from = GetCover(&gen);
+		if (from == nullptr) return Texture(0);
+		const auto px = Tiles::CoverTile(*from);
+		if (g_cover_texture < 0) g_cover_texture = createTextureFromPixels(px.data(), 256, 256);
+		else setTexturePixels(g_cover_texture, px.data(), 256, 256);
+		g_cover_of = gen;
+	}
+	return g_cover_texture;
 }
 
 } // namespace
 
+// The game draws the station's picture itself (tiles.cpp). Only while the wheel is open on the station with an older one (the
+// song changed under it, or the station was only now chosen), the one of now is painted over it until the wheel closes.
 void DrawWheel(float width, float height) {
 	static float seen = 0.0f; // fades with the wheel
-	if (!g_on || !Set().cover || g_station.station == 0 || width <= 0 || height <= 0) return;
-	const bool shows = WheelOpen() && PlayerStation() == g_station.place;
+	static int   what = 0;
+	if (!g_on || width <= 0 || height <= 0) return;
+	const bool open = g_watch.wheel && WheelOpen();
+	const bool here = open && g_watch.here;
+	if (here) what = WantedPicture();
+	const bool shows = here && !Tiles::Shown(what, NowMs());
 	seen             = std::clamp(seen + (shows ? 0.12f : -0.25f), 0.0f, 1.0f);
 	if (seen <= 0.0f) return;
-	Track     t;
-	int       gen  = 0;
-	const int logo = LogoTexture();
-	CoverTexture();
-	const int what = ReadTrack(&t) && g_cover_texture >= 0 && GetCover(&gen) != nullptr ? g_cover_texture : logo;
 	// The chosen station is in the middle, at the top: its picture is a tenth of the height, 1/30 below the edge
 	const float side = height * 0.1f;
-	drawImage(what, 0.5f - side / width / 2, 1.0f / 30.0f, side / width, 0.1f, seen);
+	drawImage(Texture(what), 0.5f - side / width / 2, 1.0f / 30.0f, side / width, 0.1f, seen);
 }
 
 void RadioFrame(int64_t now) {
@@ -321,29 +350,40 @@ void RadioFrame(int64_t now) {
 	if (ours != w.ours) {
 		w.ours      = ours;
 		w.blocks_at = now;
-		if (g_direct.exchange(false)) Log("Spotify FM: the game plays it now");
 	}
-	const bool sounds = w.blocks_at != 0 && now - w.blocks_at < 600;
-	const bool wants  = sounds || g_direct;
-	g_heard           = wants;
-	if (wants != w.wants) {
+	const bool  sounds = w.blocks_at != 0 && now - w.blocks_at < 600;
+	const Radio radio  = PlayerRadio();
+	w.here             = There() && radio.place == g_station.place;
+	const bool mine    = w.here && radio.on;
+	g_mine             = mine;
+	w.wheel            = WheelOpen();
+	if (w.wheel) w.wheel_at = now;
+	// It plays when the player's radio is on and on the station; the engine may be off, as with the game's own. On foot also one that was just set to it with the wheel (at home),
+	// for as long as it sounds. Not because a car that passes or a shop has it on.
+	const bool foot  = PED::IS_PED_IN_ANY_VEHICLE(PLAYER::PLAYER_PED_ID(), FALSE, FALSE, FALSE) == FALSE;
+	const bool home  = foot && sounds && (w.wants || (w.wheel_at != 0 && now - w.wheel_at < 5000));
+	const bool turns = w.wants && w.wheel && w.here; // (the game may hush it while the wheel is open)
+	const bool wants = (mine && sounds) || home || turns;
+	w.same           = wants == w.wants ? 0 : w.same + 1;
+	if (w.same >= (wants ? 4 : 2)) { // (getting in, the car's radio is on for an instant)
+		w.same  = 0;
 		w.wants = wants;
+		g_heard = wants;
 		Ask({"auto", wants ? "play" : "pause"});
 		Log("Spotify FM: the station %s: Spotify %s", wants ? "is on" : "is off", wants ? "plays" : "pauses");
 	}
+	if (There()) Tiles::Wheel(g_image, g_station.manager, kHost, w.wheel || now - w.wheel_at < 500, WantedPicture(), now);
 	if (now < w.second) return;
 	w.second = now + 1000;
 	Attach();
 	if (g_station.station == 0) return;
 	Texts();
-	const int  place = PlayerStation();
-	const bool here  = place == g_station.place;
 	const uint32_t all = g_all;
 	const bool     runs = all - w.all_second > 50; // the game's sound goes on (not paused, not loading)
 	const bool     made = ours != w.ours_second;
 	w.all_second        = all;
 	w.ours_second       = ours;
-	if (here) {
+	if (mine) {
 		if (made || !runs) {
 			w.quiet = 0;
 			if (made) w.tried = false;
@@ -354,20 +394,17 @@ void RadioFrame(int64_t now) {
 				w.tried = true;
 				Log("Spotify FM: the station makes no sound while the game does: tuned in again");
 				radioStationTune(kHost);
-			} else if (!g_direct.exchange(true)) {
-				Log("Spotify FM: the game makes no sound for it: Spotify plays by itself");
 			}
 		}
 	} else {
 		w.quiet = 0;
 		w.tried = false;
-		if (g_direct.exchange(false)) Log("Spotify FM: the station was left");
 	}
 	if (now >= w.levels) {
 		w.levels     = now + 60000;
 		const auto l = TakeLevels();
 		if (l.blocks != 0) {
-			Log("Spotify FM: a minute: %u blocks, %u without music, %.1f dB (as captured, at most %.5f)", l.blocks, l.missing, static_cast<double>(l.ours_db), static_cast<double>(l.raw_peak));
+			Log("Spotify FM: a minute: %u blocks, %u without music, %.1f dB (as captured, at most %.5f), %d channels", l.blocks, l.missing, static_cast<double>(l.ours_db), static_cast<double>(l.raw_peak), g_channels.load());
 		}
 	}
 }
@@ -376,6 +413,7 @@ bool StationOn() {
 	if (!Install()) return false;
 	g_on    = true;
 	g_watch = {};
+	Tiles::Start();
 	return true;
 }
 
@@ -383,9 +421,10 @@ void Tune() { radioStationTune(kHost); }
 
 void StationOff() {
 	if (!g_on) return;
-	if (g_watch.wants) Ask({"auto", "pause"});
+	Ask({"auto", "pause"}); // (it gets its own volume back)
 	Detach();
-	g_on = g_heard = g_direct = false;
+	Tiles::Stop();
+	g_on = g_heard = false;
 	g_watch = {};
 }
 

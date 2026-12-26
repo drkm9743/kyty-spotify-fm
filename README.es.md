@@ -4,11 +4,11 @@
 
 Spotify en la radio de GTA VI, para la versión de Xbox **1.0.2.1** en Windows con el launcher Vodka (ViceHook). Esta es la rama `vodka`: la de KytyPS5-Native en Linux es `main`.
 
-Suena lo que tengas en tu Spotify, con la portada en la rueda y el nombre de la canción debajo. Si sales del coche o cambias de emisora, se pausa.
+Suena lo que tengas en tu Spotify, con la portada en la rueda y el nombre de la canción debajo. Solo suena con la radio encendida y en su emisora, esté el motor en marcha o no: si la apagas, sales del coche o cambias de emisora, se pausa.
 
 Es un mod aparte: `SpotifyFM.asi`. Funciona solo, y [EtherMenu](https://github.com/drkm9743/EtherMenu-GTAVI) tiene una página «Radio de Spotify» que lo maneja.
 
-A diferencia de la versión de consola no sustituye a WKTT: usa una emisora que el juego trae pero esconde, así que no se pierde ninguna. Es la última de la rueda. Con otra versión del juego no hace nada.
+Ocupa el sitio de WKTT, la emisora de tertulias, como la versión de consola: mientras el mod está puesto, sus programas no se oyen, tampoco en otros coches. Las emisoras de música no se tocan. En la rueda sale el logotipo de Spotify, y la portada cuando suena una canción. Con otra versión del juego no hace nada.
 
 ## Instalar
 
@@ -19,7 +19,7 @@ Copia `SpotifyFM.asi` y la carpeta `SpotifyFM` en la carpeta `mods` de Vodka. Al
 | `SOURCE` | `app` o `speaker`, mira abajo |
 | `GAIN` | el volumen respecto al del propio Spotify (1.0: igual) |
 | `NAME` | el nombre de la emisora en la rueda |
-| `COVER`, `PHONE` | con 0 quitas la portada de la rueda o la app del móvil |
+| `COVER`, `PHONE` | con 0 quitas la portada de la rueda (queda el logotipo) o la app del móvil |
 | `SPEAKER_NAME` | el nombre del altavoz en Spotify |
 | `MOD` | 0: el mod no hace nada |
 
@@ -27,7 +27,7 @@ Copia `SpotifyFM.asi` y la carpeta `SpotifyFM` en la carpeta `mods` de Vodka. Al
 
 ### `app`
 
-La app de Spotify en el mismo PC. Es lo que viene puesto y no hay que preparar nada. Si está cerrada, el mod la abre. Mientras suena la emisora, la app queda casi muda en el mezclador de Windows, porque su sonido sale por el juego; después recupera su volumen. Hace falta Windows 10 2004 o posterior.
+La app de Spotify en el mismo PC. Es lo que viene puesto y no hay que preparar nada. Si está cerrada, el mod la abre. Mientras el juego está abierto, la app queda casi muda en el mezclador de Windows: como en la versión de consola, su sonido sale solo por las radios del juego. Si le das al play sin una radio puesta, la canción avanza pero no se oye. Al cerrar el juego, o si se cuelga, Spotify se pausa y recupera su volumen. Hace falta Windows 10 2004 o posterior.
 
 ### `speaker` (Premium)
 

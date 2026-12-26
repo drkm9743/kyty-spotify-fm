@@ -6,13 +6,12 @@
 #include "common.h"
 #include "spotify_fm.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SPOTIFY_FM_BENCH)
 
 #include "sessions.inl"
 
 #include <audioclient.h>
 #include <winhttp.h>
-#include <winstring.h>
 
 #include <algorithm>
 #include <cmath>
@@ -47,110 +46,7 @@ void Rest(int ms) { // a wait that ends with the plugin
 	for (; ms > 0 && !g_stop; ms -= 50) Sleep(static_cast<DWORD>(std::min(ms, 50)));
 }
 
-template <class F>
-F Get(const wchar_t* dll, const char* name) {
-	const HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-	return m == nullptr ? nullptr : reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(m, name)));
-}
-
-// ---- Windows' media controls. There are no headers for them here, so the methods go by their place in the interface
-// (Windows SDK 10.0.17763, windows.media.control.h; 0 to 2 are IUnknown's, 3 to 5 IInspectable's).
-
-template <class... A>
-HRESULT Method(void* object, int place, A... args) {
-	using F = HRESULT(STDMETHODCALLTYPE*)(void*, A...);
-	return reinterpret_cast<F>((*static_cast<void***>(object))[place])(object, args...);
-}
-
-const GUID kManagerStatics {0x2050c4ee, 0x11a0, 0x57de, {0xae, 0xd7, 0xc9, 0x7c, 0x70, 0x33, 0x82, 0x45}};
-const GUID kAsyncInfo {0x00000036, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
-const GUID kStream {0x0000000c, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
-
-struct Media {
-	decltype(&WindowsCreateString)       create  = nullptr;
-	decltype(&WindowsDeleteString)       erase   = nullptr;
-	decltype(&WindowsGetStringRawBuffer) buffer  = nullptr;
-	HRESULT(WINAPI* factory)(HSTRING, REFIID, void**) = nullptr;
-	HRESULT(WINAPI* stream)(IUnknown*, REFIID, void**) = nullptr;
-	Com<IUnknown>                        manager;
-
-	bool Start() {
-		if (manager) return true;
-		create  = Get<decltype(create)>(L"combase.dll", "WindowsCreateString");
-		erase   = Get<decltype(erase)>(L"combase.dll", "WindowsDeleteString");
-		buffer  = Get<decltype(buffer)>(L"combase.dll", "WindowsGetStringRawBuffer");
-		factory = Get<decltype(factory)>(L"combase.dll", "RoGetActivationFactory");
-		stream  = Get<decltype(stream)>(L"shcore.dll", "CreateStreamOverRandomAccessStream");
-		if (create == nullptr || erase == nullptr || buffer == nullptr || factory == nullptr) return false;
-		constexpr wchar_t kName[] = L"Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
-		HSTRING           name    = nullptr;
-		Com<IUnknown>     statics, asked;
-		create(kName, static_cast<UINT32>(std::size(kName) - 1), &name);
-		const HRESULT got = factory(name, kManagerStatics, statics.Any());
-		erase(name);
-		if (FAILED(got) || FAILED(Method(statics.p, 6, asked.Any()))) return false;
-		return Wait(asked.p, 5000) && SUCCEEDED(Method(asked.p, 8, manager.Any())) && manager;
-	}
-
-	static bool Wait(IUnknown* asked, int ms) { // until it is done
-		Com<IUnknown> info;
-		if (asked == nullptr || FAILED(asked->QueryInterface(kAsyncInfo, info.Any()))) return false;
-		for (; ms > 0 && !g_stop; ms -= 5) {
-			int status = 0; // 0 started, 1 completed
-			if (FAILED(Method(info.p, 7, &status)) || status > 1) return false;
-			if (status == 1) return true;
-			Sleep(5);
-		}
-		return false;
-	}
-
-	std::string Text(void* object, int place) const {
-		HSTRING s = nullptr;
-		if (FAILED(Method(object, place, &s)) || s == nullptr) return {};
-		UINT32         n = 0;
-		const wchar_t* w = buffer(s, &n);
-		std::string    out(static_cast<size_t>(n) * 3 + 1, 0);
-		out.resize(static_cast<size_t>(std::max(WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(n), out.data(), static_cast<int>(out.size()), nullptr, nullptr), 0)));
-		erase(s);
-		return out;
-	}
-
-	bool Session(Com<IUnknown>* out) { // Spotify's
-		Com<IUnknown> list;
-		UINT32        n = 0;
-		if (!Start() || FAILED(Method(manager.p, 7, list.Any())) || !list || FAILED(Method(list.p, 7, &n))) return false;
-		for (UINT32 i = 0; i < n; i++) {
-			if (FAILED(Method(list.p, 6, i, out->Any())) || !*out) continue;
-			std::string who = Text(out->p, 6);
-			for (char& c: who) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-			if (who.find("spotify") != std::string::npos) return true;
-		}
-		out->Off();
-		return false;
-	}
-
-	template <class... A>
-	bool Order(IUnknown* session, int place, A... args) { // one of the session's Try...Async
-		Com<IUnknown> asked;
-		unsigned char done = 0;
-		return SUCCEEDED(Method(session, place, args..., asked.Any())) && Wait(asked.p, 2000) && SUCCEEDED(Method(asked.p, 8, &done)) && done != 0;
-	}
-
-	std::vector<uint8_t> Picture(IUnknown* properties) {
-		std::vector<uint8_t> out;
-		Com<IUnknown>        reference, asked, opened;
-		Com<IStream>         s;
-		if (stream == nullptr || FAILED(Method(properties, 15, reference.Any())) || !reference || FAILED(Method(reference.p, 6, asked.Any())) || !Wait(asked.p, 3000) ||
-		    FAILED(Method(asked.p, 8, opened.Any())) || !opened || FAILED(stream(opened.p, kStream, s.Any()))) {
-			return out;
-		}
-		std::vector<uint8_t> part(65536);
-		for (ULONG got = 0; out.size() < (8u << 20u) && SUCCEEDED(s->Read(part.data(), static_cast<ULONG>(part.size()), &got)) && got != 0; got = 0) {
-			out.insert(out.end(), part.begin(), part.begin() + got);
-		}
-		return out;
-	}
-};
+#include "media.inl"
 
 template <class T>
 T Reference(IUnknown* info, int place, T none) { // a value that may not be there
@@ -217,21 +113,6 @@ void ReadApp(Media& media, IUnknown* session) {
 	}
 }
 
-struct FindWindowOf {
-	std::vector<DWORD> ids;
-	HWND               found = nullptr;
-};
-BOOL CALLBACK EachWindow(HWND w, LPARAM p) {
-	auto* f  = reinterpret_cast<FindWindowOf*>(p);
-	DWORD id = 0;
-	GetWindowThreadProcessId(w, &id);
-	wchar_t kind[64] = {};
-	GetClassNameW(w, kind, 63);
-	if (std::find(f->ids.begin(), f->ids.end(), id) == f->ids.end() || wcsncmp(kind, L"Chrome_WidgetWin", 16) != 0 || GetWindowTextLengthW(w) == 0) return TRUE;
-	f->found = w;
-	return FALSE;
-}
-
 // Spotify opened small, where its own installer or the Store puts it. Once a minute at most.
 bool OpenApp() {
 	static int64_t next = 0;
@@ -271,12 +152,10 @@ void AppOrder(Media& media, const std::vector<std::string>& a) {
 	Com<IUnknown> session;
 	if (!media.Session(&session)) { // it has not played yet since it was opened, or it is closed
 		const int command = what == "play" ? 46 : what == "pause" ? 47 : what == "toggle" ? 14 : what == "next" ? 11 : what == "prev" ? 12 : 0; // APPCOMMAND_MEDIA_*
-		FindWindowOf f;
-		f.ids = Sessions::Processes(L"Spotify.exe", nullptr);
-		if (!f.ids.empty()) EnumWindows(EachWindow, reinterpret_cast<LPARAM>(&f));
-		if (f.found != nullptr && command != 0) PostMessageW(f.found, WM_APPCOMMAND, reinterpret_cast<WPARAM>(f.found), static_cast<LPARAM>(command) << 16);
+		const auto ids = Sessions::Processes(L"Spotify.exe", nullptr);
+		Command(ids, command);
 		if (what != "play" && what != "toggle") return;
-		if (f.ids.empty() && !OpenApp()) {
+		if (ids.empty() && !OpenApp()) {
 			Say("Spotify is not open on this PC");
 			return;
 		}
@@ -285,7 +164,11 @@ void AppOrder(Media& media, const std::vector<std::string>& a) {
 	}
 	bool ok = true;
 	if (what == "play") ok = media.Order(session.p, 10);
-	else if (what == "pause") ok = media.Order(session.p, 11);
+	else if (what == "pause") {
+		ok = media.Order(session.p, 11);
+		const std::scoped_lock lock(g_track_lock);
+		if (ok) g_track.playing = false; // (its volume comes back when it is quiet)
+	}
 	else if (what == "toggle") ok = media.Order(session.p, 20);
 	else if (what == "next") ok = media.Order(session.p, 16);
 	else if (what == "prev") ok = media.Order(session.p, 17);
@@ -408,7 +291,7 @@ void MediaThread() {
 		if (g_source == kApp && Sessions::Processes(L"Spotify.exe", nullptr).empty() && !OpenApp()) Say("Spotify is not open on this PC");
 		while (!g_stop) {
 			auto order = NextOrder(g_on ? 200 : 500);
-			if (!g_on) {
+			if (!g_on && !(order.size() > 1 && order[0] == "auto" && order[1] == "pause")) { // (that one goes with the station)
 				g_app_there = false;
 				continue;
 			}
@@ -454,7 +337,8 @@ void MediaThread() {
 	CoUninitialize();
 }
 
-// ---- Spotify's volume while the game plays its music
+// ---- Spotify's volume while the game is open: as with the null sink of the console version, it is heard through the game's
+// radios and nowhere else
 
 constexpr float kLow = 0.001f; // -60 dB: nobody hears it, and the captured sound keeps all its detail (32-bit float)
 
@@ -464,7 +348,20 @@ struct Volume {
 
 	static std::filesystem::path File() { return g_folder / "spotify-volume.txt"; }
 
-	// Watches over it if the game closes with Spotify turned down.
+	// Spotify is turned down: what volume.exe looks at when the game is gone.
+	static void Playing(bool is) {
+		static const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, L"SpotifyFMPlays");
+		static bool         was   = false;
+		if (std::exchange(was, is) == is) return;
+		if (is) {
+			SetEvent(event);
+			Guard();
+		} else {
+			ResetEvent(event);
+		}
+	}
+
+	// Watches over it: if the game closes or crashes, volume.exe pauses Spotify and gives it its volume back.
 	static void Guard() {
 		static bool done = false;
 		if (std::exchange(done, true)) return;
@@ -475,7 +372,7 @@ struct Volume {
 		si.cb = sizeof(si);
 		if (!CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi) &&
 		    !CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-			Log("Spotify FM: volume.exe did not start (%lu): if the game closes while the station plays, Spotify stays low until the next time", GetLastError());
+			Log("Spotify FM: volume.exe did not start (%lu): when the game closes, Spotify stays very low until the next time", GetLastError());
 			return;
 		}
 		CloseHandle(pi.hThread);
@@ -483,7 +380,7 @@ struct Volume {
 	}
 
 	// Down, and kept down: it has a new session when it starts to play, or somebody moves the slider. True when it is.
-	bool Down(const std::vector<DWORD>& ids, bool app) {
+	bool Down(const std::vector<DWORD>& ids, bool app, bool now_please) {
 		if (NowMs() < next) return low;
 		float     was    = 0.0f;
 		bool      moved  = false;
@@ -503,7 +400,7 @@ struct Volume {
 			since = NowMs();
 		}
 		low  = found > 0;
-		next = NowMs() + (low ? 400 : 25);
+		next = NowMs() + (low ? 400 : now_please ? 25 : 100);
 		return low;
 	}
 	[[nodiscard]] bool Settled() const { return low && NowMs() - since > 300; }
@@ -630,6 +527,13 @@ struct Capture {
 	}
 };
 
+void Quiet() { // until Spotify is paused, a moment at most
+	for (int ms = 0; ms < 1500; ms += 20, Sleep(20)) {
+		const std::scoped_lock lock(g_track_lock);
+		if (!g_track.playing) return;
+	}
+}
+
 void SoundThread() {
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -639,19 +543,23 @@ void SoundThread() {
 		std::vector<float> quiet(960 * 2);
 		std::vector<DWORD> ids;
 		DWORD              root = 0;
-		int64_t            look = 0, retry = 0, left_at = 0, opened = 0;
+		int64_t            look = 0, retry = 0, opened = 0;
+		bool               was_taking = false;
 		bool               before = false; // the capture comes before the volume: nothing to undo
-		volume.Back();                     // (a game that ended badly)
+		int                source = -1;
 		while (!g_stop) {
 			const bool speaker = g_source == kSpeaker;
-			const bool takes   = g_on && !g_direct && (speaker || g_heard);
+			const bool takes   = g_on && (speaker || g_heard);
 			if (!g_on) {
 				capture.Close();
-				volume.Back();
+				if (volume.low) Quiet();
+				volume.Back(); // (also after a game that ended badly)
+				Volume::Playing(false);
 				Rest(200);
 				continue;
 			}
-			if (const int64_t now = NowMs(); now >= look || takes != (left_at == 0)) {
+			if (std::exchange(source, speaker ? kSpeaker : kApp) != kSpeaker && speaker) volume.Back(); // the app is not ours any more
+			if (const int64_t now = NowMs(); now >= look || takes != was_taking) {
 				look = now + 1000;
 				if (speaker) {
 					root = g_soloist;
@@ -660,22 +568,10 @@ void SoundThread() {
 					ids = Sessions::Processes(L"Spotify.exe", &root);
 				}
 			}
-			// Spotify gets its volume back once it has stopped (or goes on by itself), not while it still plays the station's song.
-			if (takes) {
-				if (left_at != 0) Flush();
-				left_at = 0;
-				volume.Down(ids, !speaker);
-			} else if (volume.low) {
-				if (left_at == 0) left_at = NowMs();
-				bool playing = false;
-				{
-					const std::scoped_lock lock(g_track_lock);
-					playing = g_track.playing;
-				}
-				if ((!playing && NowMs() - left_at > 400) || NowMs() - left_at > 1500) volume.Back();
-			} else {
-				left_at = 1;
-			}
+			if (takes && !was_taking) Flush();
+			was_taking = takes;
+			volume.Down(ids, !speaker, takes);
+			Volume::Playing(!speaker && volume.low);
 			if (root == 0) {
 				capture.Close();
 				Rest(takes ? 100 : 300);
@@ -716,7 +612,9 @@ void SoundThread() {
 				retry = NowMs() + (NowMs() - opened < 3000 ? 2000 : 100);
 			}
 		}
+		if (volume.low) Quiet();
 		volume.Back();
+		Volume::Playing(false);
 	}
 	CoUninitialize();
 }
@@ -886,7 +784,7 @@ void Stop() {
 
 } // namespace Fm::Os
 
-#else // the test bench on Linux: no Spotify there
+#else // the test bench: no Spotify there
 
 namespace Fm::Os {
 void        Start() {}

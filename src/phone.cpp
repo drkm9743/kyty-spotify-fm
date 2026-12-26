@@ -1,7 +1,7 @@
 // kyty-spotify-fm on Windows: GTA VI for Xbox (1.0.2.1) under Vodka, as a plugin of ViceHook.
 // The app "Spotify Connect" on the in-game phone: the same pictures and buttons as phone.inl on the console build. There the
-// game reserved a screen for it and its icon went into the game's own list; here ViceHook adds the icon (phoneAppAdd) and
-// draws our picture on the phone (phoneScreenShow).
+// game reserved a screen for it and its icon went into the game's own list; here ViceHook adds the icon (phoneAppAdd),
+// whose picture the game has from us (tiles.cpp), and draws ours on the phone (phoneScreenShow).
 #include "common.h"
 #include "spotify_fm.h"
 
@@ -865,13 +865,15 @@ void PaintThread() {
 // ---- on the phone (the script's thread)
 
 const uint32_t     APP_ID      = 0x5C0771F0;            // as on the console
-constexpr uint64_t ICON_KEY    = 0x7F76BAFA77B67264ull; // app_icon_default: a placeholder no app shows
-constexpr uint32_t DO_LAUNCH   = 0xE15DE0A1, DO_EXIT = 0xDE4D21CB;
+constexpr uint64_t ICON_KEY    = 0x7F76BAFA77B67264ull; // app_icon_default: a placeholder no app shows; tiles.cpp makes it ours
+constexpr uint32_t DO_EXIT     = 0xDE4D21CB;
 bool               g_added     = false;
 bool               g_want      = false; // PHONE of the settings
 bool               g_was_open  = false; // the phone
 bool               g_at_home   = false;
 int                g_home_was  = -1;    // phoneHomeGeneration when it was put away
+int                g_said_home = -1;
+int64_t            g_open_since = 0;
 int                g_app_layer = 0, g_home_layer = 0, g_up = 0;
 std::string        g_home_as;           // what the home layer shows
 uint32_t           g_last = 0, g_held = 0, g_repeat = 0;
@@ -898,7 +900,7 @@ void OnSelect(const char*, const char* json, void*) {
 			Log("Spotify FM: phone: the app is open");
 			g_input_wake.notify_all();
 		}
-	} else if (home && item == DO_LAUNCH) {
+	} else if (home) { // another app opens over the home screen
 		g_at_home = false;
 	}
 }
@@ -960,9 +962,11 @@ bool IconPlace(float* x, float* y) {
 	return true;
 }
 
+// Over the home screen: the name of our app while it is the chosen one (the game knows none for it), and the icon only if the
+// game cannot have our picture.
 int HomeLayer() {
 	float      x = 0, y = 0;
-	const bool focus = phoneFocusedApp() == APP_ID, placed = IconPlace(&x, &y);
+	const bool focus = phoneFocusedApp() == APP_ID, placed = !Tiles::PhoneIcon() && IconPlace(&x, &y);
 	if (!placed && !focus) return 0;
 	char as[64];
 	std::snprintf(as, sizeof(as), "%d %d %.3f %.3f", focus ? 1 : 0, placed ? 1 : 0, static_cast<double>(x), static_cast<double>(y));
@@ -1056,7 +1060,22 @@ void Frame(bool menu) {
 		if (!g_shown) g_at_home = true;
 	}
 	g_was_open = open;
+	static uint32_t was_on = 0;
+	if (const uint32_t on = open ? phoneFocusedApp() : 0; on != was_on) { // the player moves among the icons
+		if (was_on != 0 && on != 0 && !g_shown) g_at_home = true;
+		was_on = on;
+	}
+	static int told = 0;
+	if (open && told < 3 && home != g_said_home && phoneAppShown(APP_ID) > 0 && Tiles::PhoneIcon()) {
+		if (g_open_since == 0) g_open_since = NowMs();
+		if (NowMs() - g_open_since > 1500) {
+			told++;
+			g_said_home = home;
+			Log("Spotify FM: phone: the game read our icon %d times", Tiles::PhoneIconReads());
+		}
+	}
 	if (!open) {
+		g_open_since = 0;
 		g_at_home = false;
 		if (g_shown) Close();
 	}

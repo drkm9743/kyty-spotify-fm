@@ -4,11 +4,11 @@
 
 Spotify on the GTA VI radio, for the Xbox build **1.0.2.1** on Windows with the Vodka launcher (ViceHook). This is the `vodka` branch: the one for KytyPS5-Native on Linux is `main`.
 
-You hear whatever your Spotify is playing, with the cover on the radio wheel and the song name below. Leave the car or change station and it pauses.
+You hear whatever your Spotify is playing, with the cover on the radio wheel and the song name below. It only plays with the radio switched on and on its station, whether the engine runs or not: turn it off, leave the car or change station and it pauses.
 
 It is a mod of its own: `SpotifyFM.asi`. It works alone, and [EtherMenu](https://github.com/drkm9743/EtherMenu-GTAVI) has a "Spotify radio" page that drives it.
 
-Unlike the console version it doesn't take over WKTT: it uses a station the game has but hides, so none is lost. It is the last one on the wheel. On any other version of the game it does nothing.
+It takes the place of WKTT, the talk station, like the console version: while the mod is on, its shows aren't heard, not in other cars either. The music stations are left alone. The wheel shows Spotify's logo, and the cover while a song plays. On any other version of the game it does nothing.
 
 ## Install
 
@@ -19,7 +19,7 @@ Copy `SpotifyFM.asi` and the folder `SpotifyFM` into Vodka's `mods` folder. The 
 | `SOURCE` | `app` or `speaker`, see below |
 | `GAIN` | how loud, over Spotify's own level (1.0: the same) |
 | `NAME` | the station's name on the wheel |
-| `COVER`, `PHONE` | 0 takes away the cover on the wheel, or the phone app |
+| `COVER`, `PHONE` | 0 takes away the cover on the wheel (the logo stays), or the phone app |
 | `SPEAKER_NAME` | the speaker's name in Spotify |
 | `MOD` | 0: the mod does nothing |
 
@@ -27,7 +27,7 @@ Copy `SpotifyFM.asi` and the folder `SpotifyFM` into Vodka's `mods` folder. The 
 
 ### `app`
 
-The Spotify app on the same PC. This is the default and needs no setup. The mod opens it if it's closed. While the station plays, the app is almost silent in Windows' volume mixer, because its sound comes out in the game; its volume is given back afterwards. Needs Windows 10 2004 or newer.
+The Spotify app on the same PC. This is the default and needs no setup. The mod opens it if it's closed. While the game is open, the app is almost silent in Windows' volume mixer: like on the console version, it is only heard through the game's radios. Press play without a radio on and the song moves along unheard. When the game closes or crashes, Spotify is paused and gets its volume back. Needs Windows 10 2004 or newer.
 
 ### `speaker` (Premium)
 
