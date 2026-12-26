@@ -1,7 +1,0 @@
-# Copy this file to settings.local and change what you need
-GAME=$HOME/Games/PS5/PPSA38500.zar
-PLAYER=Player
-# Where the music comes from:
-#   app      the Spotify app on this PC
-#   speaker  "GTA VI" as a Spotify speaker (run ./speaker.sh setup first)
-SOURCE=app

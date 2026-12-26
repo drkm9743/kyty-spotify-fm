@@ -1,3 +1,4 @@
-*.so
-*.so.new
-settings.local
+# Built
+out/
+obj/
+__pycache__/
