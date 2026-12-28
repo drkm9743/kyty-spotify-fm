@@ -4,6 +4,8 @@
 
 Spotify on the GTA VI radio (KytyPS5-Native, BC-250 on Linux). It takes over WKTT: you hear whatever your Spotify (Spicetify should be compatible too) is playing, with the cover on the radio wheel and the song name below. Leave the car or change station and it pauses.
 
+The one for the Xbox build on Windows (Vodka) is in [`xbox`](xbox/README.md).
+
 An alternative version for Premium users that doesn't require the Spotify app in the background is also provided.
 
 ![Radio at home](preview-radio-home.jpg)
