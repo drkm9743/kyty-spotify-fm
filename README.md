@@ -66,6 +66,12 @@ It uses the Noto font. If you have the Spotify app installed, `python3 letters.p
 
 To play without the app: `KYTY_RADIO_PHONE=0 ./launch-gta.sh`
 
+## The Vault
+
+The club The Vault plays your Spotify too, in all its rooms. If Spotify has nothing to play, the club keeps its own music. Tested on PPSA01547.
+
+To leave the club alone: `KYTY_RADIO_CLUB=0 ./launch-gta.sh`
+
 ## Other stuff
 
 To play without the mod: `KYTY_RADIO_MOD=0 ./launch-gta.sh`

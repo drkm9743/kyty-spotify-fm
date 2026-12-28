@@ -66,6 +66,12 @@ Usa la letra Noto. Si tienes instalada la app de Spotify, con `python3 letters.p
 
 Para jugar sin la app: `KYTY_RADIO_PHONE=0 ./launch-gta.sh`
 
+## The Vault
+
+En el club The Vault también suena tu Spotify, en todas sus salas. Si Spotify no tiene nada que poner, el club sigue con su música. Probado en PPSA01547.
+
+Para dejar el club como estaba: `KYTY_RADIO_CLUB=0 ./launch-gta.sh`
+
 ## Otras cosas
 
 Para jugar sin el mod: `KYTY_RADIO_MOD=0 ./launch-gta.sh`

@@ -92,6 +92,7 @@ constexpr uint64_t MIXER_POOL        = 0x28;      // float buffers, 0x400 bytes 
 constexpr uint64_t WP_BUF_IDS        = 0x8;       // u16[channels], 0xFFFF = none
 constexpr uint64_t WP_SOUND_ID       = 0x34;      // u16, the station's sound id
 constexpr uint64_t WP_CHANNELS       = 0x78;      // u16
+constexpr uint64_t WP_LENGTH         = 0xD8;      // u32, samples
 
 std::atomic<bool> g_started {false};
 bool              g_mode_spotify = false;
@@ -108,6 +109,30 @@ int64_t NowMs() {
 std::atomic<bool>     g_hooked {false};
 std::atomic<uint32_t> g_target {33};   // WKTT
 std::atomic<uint64_t> g_silenced {0};  // blocks silenced (diagnostics)
+
+// The club The Vault has several rooms. In some the music is a station, with songs of its own, that is not on the wheel;
+// in another it is one DJ set of 2 h 47 min, in three tracks that play together. Spotify takes the place of all of them;
+// while Spotify has nothing to play, the club keeps its own music. KYTY_RADIO_CLUB=0: off.
+constexpr uint32_t    CLUB_STATIONS[]  = {0xAE41BFEE, 0x131E8287, 0x8F9989F8}; // names
+constexpr int         CLUB_SET         = 3;          // the DJ set, after the stations
+constexpr int         CLUB_SOURCES     = 4;
+constexpr uint32_t    CLUB_SET_LENGTH  = 0x1CB0D940; // in samples; nothing else in the game is that long
+constexpr float       CLUB_SET_GAIN    = 0.5f;       // the game plays it 6 dB louder than the stations
+constexpr uint32_t    NO_SOUND_ID      = 0xFFFF;     // every sound that is not a station; stations too, while the game loads
+std::atomic<uint32_t> g_club[CLUB_SET] = {NO_SOUND_ID, NO_SOUND_ID, NO_SOUND_ID}; // their sound ids
+std::atomic<bool>     g_club_on {false};
+std::atomic<uint32_t> g_club_heard {0};   // bit = source: which ones made a block since the last look
+std::atomic<uint32_t> g_long_id {0}, g_long_length {0}; // another long piece the game plays: for the log
+std::atomic<uint64_t> g_club_blocks {0};  // blocks its wave players made
+std::atomic<bool>     g_club_ours {false}; // Spotify has something to play in it
+std::atomic<int64_t>  g_sound_ms {-1000000}; // when Spotify last made a sound
+
+// Another mod may play something of its own in the club (kyty_club_guest). It is asked for each block of 256 frames, 48 kHz
+// stereo, only while the club is heard, on the game's audio thread: it must not wait for anything. It returns how loud the
+// rest (Spotify or the club's own music) stays, 0 to 1. At 0 Spotify is paused.
+using ClubGuest = float (*)(float* left, float* right);
+std::atomic<ClubGuest> g_guest {nullptr};
+std::atomic<bool>      g_guest_alone {false};
 uint64_t              g_orig_generate = 0;
 
 using GenerateFn = uint64_t KYTY_SYSV_ABI (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -167,6 +192,163 @@ bool PopBlock(float (&b)[2][256]) {
 	Meter(b[1], 256, g_lvl_ours_sq, g_lvl_ours_n);
 	g_ring_r.store(r, std::memory_order_release);
 	return true;
+}
+
+// One block of Spotify's audio for every player that needs it: the club and a car radio may play at once and have to
+// carry the same sound. A player that already had the current block starts the next one.
+// The club mixes like a DJ: over the end of a song comes a short piece, much quieter, and then the next song, so for
+// seconds two or three players sound together (they come in that order, each ready some seconds before it sounds).
+// Spotify goes from song to song: it stays with one until that one ends, and then takes the newest.
+struct Share { // at the start and at the end of the block
+	float mix[2] = {}; // how much of the club's sound is Spotify
+	float part[2] = {1, 1}; // how much of Spotify this player carries
+	float rest[2] = {1, 1}; // the level of everything but the guest
+	bool  guest   = false;
+};
+struct Shared {
+	std::atomic_flag busy = ATOMIC_FLAG_INIT; // held for less than a microsecond
+	uint32_t         no   = 1;
+	uint32_t         born = 0;
+	int64_t          at   = 0;
+	struct Player {
+		uint64_t self    = 0;
+		uint32_t no      = 0; // the last block it had
+		uint32_t born    = 0;
+		int      source  = -1; // of the club; -1 = the radio
+		float    level   = 0;  // of its own sound, over the last half second
+		bool     started = false; // it has made a sound: before that the game only has it ready
+		uint32_t first = 0, last = 0; // the blocks of its first sound and its latest one
+		bool     helps   = false;
+		float    part[2] = {};
+	} had[24];
+	uint64_t lead[CLUB_SOURCES] = {}; // the player that carries Spotify in each room of the club
+	float block[2][256] = {};
+	bool  have          = false;
+	float mix[2]        = {};
+	float guest[2][256] = {};
+	bool  has_guest     = false;
+	float rest[2]       = {1, 1};
+};
+Shared g_shared;
+
+// At each new block: how much of Spotify each player of one room carries.
+void ShareOut(Shared& s, int source, uint32_t before) {
+	Shared::Player *lead = nullptr, *newest = nullptr, *sounding = nullptr, *loudest = nullptr;
+	for (auto& h: s.had) {
+		if (h.source == source && h.no == before) {
+			lead     = h.self == s.lead[source] ? &h : lead;
+			newest   = newest == nullptr || h.born > newest->born ? &h : newest; // the newest, and the newest that has begun
+			sounding = h.started && (sounding == nullptr || h.born > sounding->born) ? &h : sounding;
+			loudest  = loudest == nullptr || h.level > loudest->level ? &h : loudest;
+		}
+	}
+	if (source == CLUB_SET) { // the music is in one of the tracks; the other two are almost silent
+		lead = lead == nullptr || loudest->level > 4 * lead->level ? loudest : lead;
+	} else if (lead == nullptr || (lead->started && before - lead->last > 20 && newest->born > lead->born)) { // it ended (0.1 s quiet)
+		lead = newest;
+	} else if (sounding != nullptr && sounding->born > lead->born && (!lead->started || before - lead->first < 4700)) {
+		lead = sounding; // what it had was the short piece (less than 25 s old), and now comes the song
+	}
+	s.lead[source] = lead != nullptr ? lead->self : 0;
+	float rest     = 0;
+	for (auto& h: s.had) {
+		if (h.source != source) {
+			continue;
+		}
+		h.part[0] = h.part[1];
+		if (&h == lead) {
+			continue;
+		}
+		const bool here = h.no == before;
+		if (here && source != CLUB_SET && lead != nullptr && !lead->started && h.started && before - h.last <= 20) { // until the next song begins
+			h.helps   = h.helps || h.part[0] == 0;
+			h.part[1] = 1;
+		} else {
+			h.part[1] = here ? std::max(0.0f, h.part[0] - 1 / 37.0f) : 0.0f; // 0.2 s
+		}
+		rest += h.helps ? 0.0f : h.part[1];
+		h.helps = h.helps && h.part[1] > 0;
+	}
+	if (lead != nullptr) {
+		lead->helps   = false;
+		lead->part[1] = std::max(0.0f, 1 - rest);
+	}
+}
+
+// At each new block: the guest's piece, if the club is heard (a car radio alone also takes blocks).
+void AskGuest(Shared& s, bool club) {
+	const ClubGuest guest = g_guest.load(std::memory_order_acquire);
+	s.has_guest           = guest != nullptr && club;
+	s.rest[0]             = s.rest[1];
+	s.rest[1]             = 1;
+	if (s.has_guest) {
+		std::memset(s.guest, 0, sizeof(s.guest));
+		const float rest = guest(s.guest[0], s.guest[1]);
+		s.rest[1]        = rest >= 0 && rest <= 1 ? rest : 1.0f;
+	}
+	if (club) {
+		g_guest_alone.store(s.has_guest && s.rest[1] == 0, std::memory_order_relaxed);
+	}
+}
+
+bool TakeBlock(uint64_t self, int64_t now_ns, int source, float level, float (&b)[2][256], float (&guest)[2][256], Share* share) {
+	Shared& s = g_shared;
+	while (s.busy.test_and_set(std::memory_order_acquire)) {
+		__builtin_ia32_pause();
+	}
+	Shared::Player* mine = &s.had[0];
+	for (auto& h: s.had) {
+		if (h.self == self) {
+			mine = &h;
+			break;
+		}
+		if (static_cast<int32_t>(h.no - mine->no) < 0) { // else, the place of the one that has been away the longest
+			mine = &h;
+		}
+	}
+	if (mine->self != self || mine->source != source || s.no - mine->no > 100) { // new, or back after half a second
+		*mine      = {};
+		mine->self   = self;
+		mine->no     = s.no - 1;
+		mine->born   = ++s.born;
+		mine->source = source;
+	}
+	if (mine->no == s.no || now_ns - s.at > 20000000) {
+		const uint32_t before = s.no++;
+		s.at     = now_ns;
+		s.have   = PopBlock(s.block);
+		s.mix[0] = s.mix[1];
+		s.mix[1] = std::clamp(s.mix[1] + (g_club_ours.load(std::memory_order_relaxed) ? 0.025f : -0.025f), 0.0f, 1.0f); // 0.2 s
+		for (int k = 0; k < CLUB_SOURCES; k++) {
+			ShareOut(s, k, before);
+		}
+		AskGuest(s, source >= 0 || std::any_of(std::begin(s.had), std::end(s.had), [&](const auto& h) { return h.source >= 0 && before - h.no <= 2; }));
+	}
+	mine->no = s.no;
+	mine->level += (level - mine->level) * 0.01f;
+	if (level > 0) {
+		mine->first   = mine->started ? mine->first : s.no;
+		mine->last    = s.no;
+		mine->started = true;
+	}
+	if (source >= 0) {
+		const bool alone = std::none_of(std::begin(s.had), std::end(s.had), [&](const auto& h) {
+			return &h != mine && h.source == source && s.no - h.no <= 1;
+		});
+		if (alone && mine->part[1] == 0) { // the first one in: all of it from the start
+			mine->part[0] = mine->part[1] = 1;
+		}
+		*share = {{s.mix[0], s.mix[1]}, {mine->part[0], mine->part[1]}, {s.rest[0], s.rest[1]}, s.has_guest};
+		if (s.has_guest) {
+			std::memcpy(guest, s.guest, sizeof(guest));
+		}
+	}
+	const bool have = s.have;
+	if (have) {
+		std::memcpy(b, s.block, sizeof(b));
+	}
+	s.busy.clear(std::memory_order_release);
+	return have;
 }
 
 // Look-ahead peak limiter (stereo-linked): the gain goes down smoothly over the 5 ms before a peak and back up
@@ -241,27 +423,55 @@ void InjectThread(FILE* log) {
 		while ((got = std::fread(buf.data(), sizeof(float) * 2, 512, p)) > 0) {
 			uint32_t w = g_ring_w.load(std::memory_order_relaxed);
 			const float gain = g_gain.load(std::memory_order_relaxed);
+			float       peak = 0;
 			for (size_t k = 0; k < got; k++, w++) {
 				float l = buf[k * 2], r = buf[k * 2 + 1];
+				peak = std::max({peak, std::fabs(l), std::fabs(r)});
 				lim.Process(l, r, gain);
 				const uint32_t i = (w & (RING_FRAMES - 1)) * 2;
 				g_ring[i]        = l;
 				g_ring[i + 1]    = r;
 			}
 			g_ring_w.store(w, std::memory_order_release);
+			if (peak > 1e-4f) {
+				g_sound_ms = NowMs();
+			}
 		}
 		pclose(p);
 	}
 }
 
-// Runs on the game's audio thread: no locks, no allocation, no logging.
+// Which of the club's musics a player belongs to; -1 = none.
+int ClubSource(uint64_t self, uint32_t sound_id) {
+	if (sound_id == NO_SOUND_ID || sound_id == 0 || sound_id == g_target.load(std::memory_order_relaxed) || !g_club_on.load(std::memory_order_relaxed)) {
+		return -1;
+	}
+	for (int i = 0; i < CLUB_SET; i++) {
+		if (sound_id == g_club[i].load(std::memory_order_relaxed)) {
+			return i;
+		}
+	}
+	const auto length = *reinterpret_cast<const volatile uint32_t*>(self + WP_LENGTH);
+	if (length == CLUB_SET_LENGTH) {
+		return CLUB_SET;
+	}
+	if (length > 48000u * 1200) {
+		g_long_id.store(sound_id, std::memory_order_relaxed);
+		g_long_length.store(length, std::memory_order_relaxed);
+	}
+	return -1;
+}
+
+// Runs on the game's audio thread: no allocation, no logging, no lock held for more than a moment.
 uint64_t KYTY_SYSV_ABI GenerateFrameHook(uint64_t self, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
 	const uint64_t r = reinterpret_cast<GenerateFn>(g_orig_generate)(self, a1, a2, a3, a4, a5);
 	if (self == 0) {
 		return r;
 	}
 	const auto sound_id = *reinterpret_cast<const volatile uint16_t*>(self + WP_SOUND_ID);
-	if (sound_id != g_target.load(std::memory_order_relaxed)) {
+	const int  source   = g_inject.load(std::memory_order_relaxed) ? ClubSource(self, sound_id) : -1;
+	const bool club     = source >= 0;
+	if (sound_id != g_target.load(std::memory_order_relaxed) && !club) {
 		if (g_inject.load(std::memory_order_relaxed)) { // the other stations' level, to match ours to it
 			const uint64_t mx = *reinterpret_cast<const volatile uint64_t*>(g_base + RVA_MIXER);
 			const uint64_t pl = mx != 0 ? *reinterpret_cast<const volatile uint64_t*>(mx + MIXER_POOL) : 0;
@@ -286,17 +496,31 @@ uint64_t KYTY_SYSV_ABI GenerateFrameHook(uint64_t self, uint64_t a1, uint64_t a2
 	}
 	// With injection, one wave player of the station (the owner) plays Spotify's audio; the others are silent
 	// (copies of one station would add up). Ownership passes on after 20 ms without a call.
-	float block[2][256];
+	float block[2][256], guest[2][256];
+	Share share;
 	bool  have = false;
 	if (g_inject.load(std::memory_order_relaxed)) {
 		struct timespec ts {};
 		clock_gettime(CLOCK_MONOTONIC, &ts);
 		const int64_t  now_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 		const uint64_t owner  = g_owner.load(std::memory_order_relaxed);
-		if (owner == self || now_ns - g_owner_ns.load(std::memory_order_relaxed) > 20000000) {
+		if (club) {
+			const auto id  = *reinterpret_cast<const volatile uint16_t*>(self + WP_BUF_IDS);
+			const auto own = reinterpret_cast<const float*>(pool + (static_cast<uint64_t>(id) << 10u));
+			float      level = 0; // 0 = silent
+			for (int k = 0; id != 0xFFFF && k < 256; k++) {
+				level += std::fabs(own[k]) > 1e-5f ? own[k] * own[k] : 0.0f;
+			}
+			have = TakeBlock(self, now_ns, source, level / 256, block, guest, &share);
+			g_club_blocks.fetch_add(1, std::memory_order_relaxed);
+			g_club_heard.fetch_or(1u << source, std::memory_order_relaxed);
+			if (share.mix[0] == 0 && share.mix[1] == 0 && !share.guest && share.rest[0] == 1) { // the club's own music
+				return r;
+			}
+		} else if (owner == self || now_ns - g_owner_ns.load(std::memory_order_relaxed) > 20000000) {
 			g_owner.store(self, std::memory_order_relaxed);
 			g_owner_ns.store(now_ns, std::memory_order_relaxed);
-			have = PopBlock(block);
+			have = TakeBlock(self, now_ns, -1, 0, block, guest, &share);
 		}
 	}
 	for (uint16_t i = 0; i < n; i++) {
@@ -305,7 +529,20 @@ uint64_t KYTY_SYSV_ABI GenerateFrameHook(uint64_t self, uint64_t a1, uint64_t a2
 			continue;
 		}
 		auto* out = reinterpret_cast<float*>(pool + (static_cast<uint64_t>(id) << 10u));
-		if (!have) {
+		if (club) {
+			for (int k = 0; k < 256; k++) {
+				const float t    = static_cast<float>(k) / 256.0f;
+				const float m    = share.mix[0] + (share.mix[1] - share.mix[0]) * t;
+				const float part = share.part[0] + (share.part[1] - share.part[0]) * t;
+				const float ours = !have ? 0.0f : n == 2 ? block[i][k] : 0.5f * (block[0][k] + block[1][k]);
+				const float gain = source == CLUB_SET ? CLUB_SET_GAIN : 1.0f;
+				out[k]           = out[k] * (1 - m) + ours * m * part * gain;
+				if (share.guest || share.rest[0] != 1) {
+					const float theirs = !share.guest ? 0.0f : n == 2 ? guest[i][k] : 0.5f * (guest[0][k] + guest[1][k]);
+					out[k]             = Shape(out[k] * (share.rest[0] + (share.rest[1] - share.rest[0]) * t) + theirs * part * gain, 1.0f);
+				}
+			}
+		} else if (!have) {
 			std::memset(out, 0, 0x400);
 		} else if (n == 2) {
 			std::memcpy(out, block[i], 0x400);
@@ -315,7 +552,9 @@ uint64_t KYTY_SYSV_ABI GenerateFrameHook(uint64_t self, uint64_t a1, uint64_t a2
 			}
 		}
 	}
-	g_silenced.fetch_add(1, std::memory_order_relaxed);
+	if (!club) {
+		g_silenced.fetch_add(1, std::memory_order_relaxed);
+	}
 	return r;
 }
 
@@ -2331,7 +2570,12 @@ void GiveSong(uint64_t* ctx, uint64_t native, bool artist) {
 	const uint64_t mgr   = *reinterpret_cast<const volatile uint64_t*>(g_base + RVA_RADIO_MGR);
 	const uint64_t tuned = mgr != 0 ? *reinterpret_cast<const volatile uint64_t*>(mgr + MGR_TUNED) : 0;
 	const uint64_t st    = asked != 0 ? asked : tuned;
-	if (!g_line_mode.load(std::memory_order_relaxed) || st == 0 || *reinterpret_cast<const volatile uint16_t*>(st + ST_SOUND_ID) != WKTT_SOUND_ID) {
+	if (!g_line_mode.load(std::memory_order_relaxed) || st == 0) {
+		return;
+	}
+	const uint32_t id = *reinterpret_cast<const volatile uint16_t*>(st + ST_SOUND_ID);
+	if (id != WKTT_SOUND_ID && (!g_club_ours.load(std::memory_order_relaxed) || !g_club_on.load(std::memory_order_relaxed) || id == NO_SOUND_ID ||
+	                            std::none_of(std::begin(g_club), std::end(g_club), [&](const auto& c) { return c.load(std::memory_order_relaxed) == id; }))) {
 		return;
 	}
 	auto*          result = reinterpret_cast<uint64_t*>(ctx[1]);
@@ -2650,6 +2894,37 @@ int TargetWheelPos(uint64_t mgr) {
 	return -1;
 }
 
+// The club's stations, by name: their sound ids are not the same in every version of the game, and while it loads they
+// have none yet (0xFFFF, as every sound that is not a station).
+void FindClub(uint64_t mgr, FILE* log) {
+	uint32_t n = 0;
+	if (!Peek(mgr + MGR_STATION_CNT, &n) || n == 0 || n > 512) {
+		return;
+	}
+	uint32_t found[CLUB_SET] = {NO_SOUND_ID, NO_SOUND_ID, NO_SOUND_ID};
+	for (uint32_t i = 0; i < n; i++) {
+		uint64_t st = 0, asset = 0;
+		uint32_t hash = 0;
+		uint16_t id   = 0;
+		if (!Peek(mgr + MGR_STATIONS + i * 8ull, &st) || st == 0 || !Peek(st + ST_ASSET, &asset) || asset == 0 || !Peek(asset + ASSET_NAME_HASH, &hash)) {
+			continue;
+		}
+		for (int k = 0; k < CLUB_SET; k++) {
+			if (hash == CLUB_STATIONS[k] && Peek(st + ST_SOUND_ID, &id) && id != 0 && id != g_target.load()) {
+				found[k] = id;
+			}
+		}
+	}
+	bool news = false;
+	for (int k = 0; k < CLUB_SET; k++) {
+		news |= g_club[k].exchange(found[k]) != found[k];
+	}
+	if (news) {
+		std::fprintf(log, "[Club] The Vault's stations are %u, %u and %u (65535 = not yet)\n", found[0], found[1], found[2]);
+		std::fflush(log);
+	}
+}
+
 void Watch() {
 	FILE* log = OpenLog();
 	if (log == nullptr) {
@@ -2677,6 +2952,14 @@ void Watch() {
 						std::fflush(log);
 					}
 				}
+				static const bool club_on = [] {
+					const char* v = std::getenv("KYTY_RADIO_CLUB");
+					return v == nullptr || std::strcmp(v, "0") != 0;
+				}();
+				if (club_on && (tick % 100) == 0) { // every 3 s: loading a game may number them again
+					FindClub(w.mgr, log);
+				}
+				g_club_on = club_on;
 				uint32_t wc = 0;
 				Peek(w.mgr + MGR_WHEEL_CNT, &wc);
 				const bool open = WheelOpen(w.mgr, log);
@@ -2893,8 +3176,45 @@ void Watch() {
 				last_blocks = blocks;
 				last_audio  = std::chrono::steady_clock::now();
 			}
-			const bool audible = std::chrono::steady_clock::now() - last_audio < std::chrono::milliseconds(600);
-			g_heard = audible;
+			bool audible = std::chrono::steady_clock::now() - last_audio < std::chrono::milliseconds(600);
+			// The club's players come and go with its songs: Spotify goes on through a gap of a few seconds.
+			static uint64_t last_club = 0;
+			static int64_t  club_ms   = -1000000;
+			if (const uint64_t n = g_club_blocks.load(); n != last_club) {
+				last_club = n;
+				club_ms   = NowMs();
+			}
+			const bool in_club = NowMs() - club_ms < 3000;
+			const bool guest   = in_club && g_guest_alone.load(); // another mod plays there now: Spotify waits
+			audible            = audible || (in_club && !guest);
+			g_heard            = audible;
+			const int64_t quiet = NowMs() - g_sound_ms.load();
+			const bool    ours  = quiet < 4000 || (g_has_song.load() && quiet < 15000);
+			static bool   was_club = false, was_ours = false, was_guest = false;
+			if (in_club != was_club || (in_club && ours != was_ours)) {
+				std::fprintf(log, "[Club] %s\n", !in_club ? "left" : ours ? "inside: Spotify" : "inside: its own music (nothing from Spotify)");
+				std::fflush(log);
+			}
+			if (guest != was_guest) {
+				was_guest = guest;
+				std::fprintf(log, "[Club] %s\n", guest ? "another mod plays its own music: Spotify waits" : "the other mod's music ended");
+				std::fflush(log);
+			}
+			static uint32_t rooms = 0, long_id = 0;
+			if (const uint32_t now_in = g_club_heard.exchange(0); now_in != 0 && now_in != rooms) {
+				rooms = now_in;
+				std::fprintf(log, "[Club] music near: %s%s%s%s\n", now_in & 1 ? "station 1 " : "", now_in & 2 ? "station 2 " : "", now_in & 4 ? "station 3 " : "",
+				             now_in & 8 ? "the DJ set" : "");
+				std::fflush(log);
+			}
+			if (const uint32_t id = g_long_id.load(); id != long_id) {
+				long_id = id;
+				std::fprintf(log, "[Club] another long piece near: id %u, %u samples (left as it is)\n", id, g_long_length.load());
+				std::fflush(log);
+			}
+			was_club    = in_club;
+			was_ours    = ours;
+			g_club_ours = ours;
 			const bool want    = g_inject.load() ? audible : now.radio_on == 1 && now.sound_id == g_target.load() && audible;
 			if (want != on_target) {
 				on_target = want;
@@ -3295,3 +3615,8 @@ __attribute__((constructor)) void OnLoad() {
 }
 
 } // namespace
+
+// For another mod in the same process: its own music for the club, or nullptr for none (see ClubGuest).
+extern "C" __attribute__((visibility("default"))) void kyty_club_guest(float (*guest)(float* left, float* right)) {
+	g_guest.store(guest, std::memory_order_release);
+}
